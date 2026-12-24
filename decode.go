@@ -97,6 +97,8 @@ func (w *Webp) DecodeInto(dst *image.NRGBA) error {
 	if dst == nil {
 		return errors.New("webp: nil image")
 	}
+	w.RLock()
+	defer w.RUnlock()
 	b := dst.Bounds()
 	if b.Min.X != 0 || b.Min.Y != 0 || b.Dx() != w.Width || b.Dy() != w.Height {
 		return errors.Errorf("webp: destination is %v, image is %dx%d", b, w.Width, w.Height)
@@ -158,6 +160,18 @@ func (w *Webp) ToImage() (image.Image, error) {
 //
 // ToImageWith decodes the image with the given options.
 func (w *Webp) ToImageWith(opt DecodeOptions) (image.Image, error) {
+	w.RLock()
+	defer w.RUnlock()
+	return w.toImageWithLocked(opt)
+}
+
+// toImageWithLocked 是持有读锁的 ToImageWith 实现，供 Image 的缓存路径和
+// 公开入口共用。调用方必须持有读锁，它不会再递归取锁。
+//
+// toImageWithLocked is ToImageWith with the read lock held; the cached Image
+// path and the public entry point share it. The caller must hold the read lock;
+// it never acquires the lock recursively.
+func (w *Webp) toImageWithLocked(opt DecodeOptions) (image.Image, error) {
 	maxPixels := opt.MaxPixels
 	if maxPixels <= 0 {
 		maxPixels = defaultMaxPixels
@@ -171,14 +185,11 @@ func (w *Webp) ToImageWith(opt DecodeOptions) (image.Image, error) {
 	}
 
 	if w.HasAnimation {
-		frames, _, err := w.Frames(maxPixels)
+		frame, _, err := w.frameAtLocked(opt.Frame, FrameOptions{MaxPixels: maxPixels}, len(w.ANMFs))
 		if err != nil {
 			return nil, err
 		}
-		if opt.Frame < 0 || opt.Frame >= len(frames) {
-			return nil, errors.Errorf("webp: frame %d out of range (%d frames)", opt.Frame, len(frames))
-		}
-		return toPixelFormat(frames[opt.Frame], opt.Format), nil
+		return toPixelFormat(frame, opt.Format), nil
 	}
 
 	img, err := w.decodeStill(w.VP8, w.VP8L, w.ALPH, maxPixels)

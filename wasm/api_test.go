@@ -2,6 +2,7 @@ package wasm
 
 import (
 	"bytes"
+	"encoding/binary"
 	"image"
 	"image/color"
 	"os"
@@ -10,6 +11,26 @@ import (
 
 	"github.com/knoweather/simple-webp"
 )
+
+// clearAnimationFlagForTest flips the VP8X animation bit while keeping the
+// ANIM/ANMF chunks, leaving an animation-only stream the lenient parser accepts.
+func clearAnimationFlagForTest(t *testing.T, data []byte) []byte {
+	t.Helper()
+	out := append([]byte(nil), data...)
+	for off := 12; off+8 <= len(out); {
+		size := int(binary.LittleEndian.Uint32(out[off+4 : off+8]))
+		if off+8+size > len(out) {
+			t.Fatalf("truncated chunk at %d", off)
+		}
+		if string(out[off:off+4]) == "VP8X" {
+			out[off+8] &^= 0x02
+			return out
+		}
+		off += 8 + size + size&1
+	}
+	t.Fatal("stream has no VP8X chunk")
+	return nil
+}
 
 // sampleWebp 用主库的编码器在内存里构造一张小 WebP（编码有意不属于 wasm 包的
 // 职责——这里只为测试生成解码输入）。
@@ -207,6 +228,117 @@ func TestDecodeFramesAnimated(t *testing.T) {
 	}
 }
 
+// TestDecodeFrameAnimated 验证 DecodeFrame 按帧号只返回指定帧，尺寸、时长与像素
+// 都和主库解码结果一致，越界索引报错。
+//
+// TestDecodeFrameAnimated checks that DecodeFrame returns only the requested
+// frame with the same size, duration and pixels as the library, and rejects
+// out-of-range indices.
+func TestDecodeFrameAnimated(t *testing.T) {
+	data := loadFixture(t, "anim.webp")
+	w, err := simple_webp.ParseWebpBytes(data)
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	if !w.HasAnimation {
+		t.Skip("anim.webp is not animated")
+	}
+	imgs, durs, err := w.Frames(0)
+	if err != nil {
+		t.Fatalf("library frames: %v", err)
+	}
+	for i := range imgs {
+		frame, err := DecodeFrame(data, i)
+		if err != nil {
+			t.Fatalf("decode frame %d: %v", i, err)
+		}
+		if frame.Width != w.Width || frame.Height != w.Height {
+			t.Fatalf("frame %d size = %dx%d, want %dx%d", i, frame.Width, frame.Height, w.Width, w.Height)
+		}
+		if frame.Duration != durs[i] {
+			t.Fatalf("frame %d duration = %d, want %d", i, frame.Duration, durs[i])
+		}
+		if !bytes.Equal(frame.RGBA, imgs[i].Pix) {
+			t.Fatalf("frame %d pixels differ from library decode", i)
+		}
+	}
+	if _, err := DecodeFrame(data, -1); err == nil {
+		t.Fatal("DecodeFrame accepted a negative index")
+	}
+	if _, err := DecodeFrame(data, len(imgs)); err == nil {
+		t.Fatal("DecodeFrame accepted an out-of-range index")
+	}
+}
+
+// TestFrameIndexAnimated 验证 FrameIndex 返回的元数据与偏移和主库一致，且
+// 静态图报错。
+//
+// TestFrameIndexAnimated checks that FrameIndex matches the library's metadata
+// and offsets, and that a still image is an error.
+func TestFrameIndexAnimated(t *testing.T) {
+	data := loadFixture(t, "anim.webp")
+	w, err := simple_webp.ParseWebpBytes(data)
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	if !w.HasAnimation {
+		t.Skip("anim.webp is not animated")
+	}
+	want, err := w.FrameIndex()
+	if err != nil {
+		t.Fatalf("library frame index: %v", err)
+	}
+	got, err := FrameIndex(data)
+	if err != nil {
+		t.Fatalf("frame index: %v", err)
+	}
+	if len(got) != len(want) {
+		t.Fatalf("frame count = %d, want %d", len(got), len(want))
+	}
+	for i := range want {
+		g, wnt := got[i], want[i]
+		if g.X != wnt.X || g.Y != wnt.Y || g.Width != wnt.Width || g.Height != wnt.Height ||
+			g.Duration != wnt.Duration || g.Blend != wnt.Blend || g.Dispose != wnt.Dispose ||
+			g.Lossless != wnt.Lossless || g.HasAlpha != wnt.HasAlpha ||
+			g.DataOffset != wnt.DataOffset || g.DataLength != int64(wnt.DataLength) ||
+			g.AlphaOffset != wnt.AlphaOffset || g.AlphaLength != int64(wnt.AlphaLength) {
+			t.Fatalf("frame %d index entry %+v does not match %+v", i, g, wnt)
+		}
+	}
+	if _, err := FrameIndex(sampleWebp(t)); err == nil {
+		t.Fatal("FrameIndex accepted a still image")
+	}
+}
+
+// TestDecodeFrameStill 验证静态图经 DecodeFrame(0) 返回单帧，像素与 Decode 一致，
+// 且只有索引 0 合法。
+//
+// TestDecodeFrameStill checks that a still image through DecodeFrame(0) returns
+// a single frame matching Decode, and that only index 0 is valid.
+func TestDecodeFrameStill(t *testing.T) {
+	data := sampleWebp(t)
+	frame, err := DecodeFrame(data, 0)
+	if err != nil {
+		t.Fatalf("decode frame 0: %v", err)
+	}
+	res, err := Decode(data)
+	if err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if frame.Duration != 0 {
+		t.Fatalf("still: duration = %d, want 0", frame.Duration)
+	}
+	if frame.Width != res.Width || frame.Height != res.Height {
+		t.Fatalf("still: size = %dx%d, want %dx%d", frame.Width, frame.Height, res.Width, res.Height)
+	}
+	if !bytes.Equal(frame.RGBA, res.RGBA) {
+		t.Fatal("still frame pixels differ from Decode")
+	}
+	if _, err := DecodeFrame(data, 1); err == nil {
+		t.Fatal("DecodeFrame accepted index 1 on a still image")
+	}
+}
+
 // TestDecodeFramesStill 验证静图经 DecodeFrames 返回单帧、时长为 0，且像素与
 // Decode 一致。
 //
@@ -230,5 +362,38 @@ func TestDecodeFramesStill(t *testing.T) {
 	}
 	if !bytes.Equal(frames[0].RGBA, res.RGBA) {
 		t.Fatal("still frame pixels differ from Decode")
+	}
+}
+
+// TestFlaglessAnimationConsistent verifies that the WASM entry points follow
+// the same animation decision as the core decoder when ANMF chunks exist but
+// the VP8X animation flag is clear: none of them treats it as animated.
+func TestFlaglessAnimationConsistent(t *testing.T) {
+	data := clearAnimationFlagForTest(t, loadFixture(t, "anim.webp"))
+	w, err := simple_webp.ParseWebpBytes(data)
+	if err != nil {
+		t.Fatalf("lenient parse: %v", err)
+	}
+	if w.HasAnimation {
+		t.Fatal("HasAnimation is still true after clearing the VP8X flag")
+	}
+	info, err := Info(data)
+	if err != nil {
+		t.Fatalf("info: %v", err)
+	}
+	if info.HasAnimation || info.FrameCount != 0 {
+		t.Fatalf("Info reports animation=%v frameCount=%d for a flagless stream", info.HasAnimation, info.FrameCount)
+	}
+	if _, err := Decode(data); err == nil {
+		t.Fatal("Decode treated a flagless animation-only stream as animated")
+	}
+	if _, err := DecodeFrames(data); err == nil {
+		t.Fatal("DecodeFrames treated a flagless animation-only stream as animated")
+	}
+	if _, err := DecodeFrame(data, 0); err == nil {
+		t.Fatal("DecodeFrame treated a flagless animation-only stream as animated")
+	}
+	if _, err := FrameIndex(data); err == nil {
+		t.Fatal("FrameIndex treated a flagless animation-only stream as animated")
 	}
 }

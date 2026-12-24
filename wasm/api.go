@@ -19,6 +19,7 @@
 package wasm
 
 import (
+	"fmt"
 	"image"
 	"image/draw"
 
@@ -145,6 +146,109 @@ func DecodeFrames(data []byte) ([]*FrameResult, error) {
 	}}, nil
 }
 
+// DecodeFrame 解析并只解码动画的第 index 帧（0 起），返回该帧合成后的画布像素
+// 与显示时长；静态图只有第 0 帧（Duration 为 0）。除此之外与 DecodeFrames 一致：
+// RGBA 为直通 alpha，尺寸为画布尺寸。
+//
+// DecodeFrame parses and decodes only frame index (zero based) of an animation,
+// returning the composited canvas pixels and display duration. A still image has
+// only frame 0 (Duration 0). Otherwise it follows DecodeFrames: RGBA is straight
+// alpha and the size is the canvas size.
+func DecodeFrame(data []byte, index int) (*FrameResult, error) {
+	w, err := simple_webp.ParseWebpBytes(data)
+	if err != nil {
+		return nil, err
+	}
+	if !w.HasAnimation {
+		if index != 0 {
+			return nil, fmt.Errorf("webp: frame %d out of range (1 frame)", index)
+		}
+		img, err := w.ToImage()
+		if err != nil {
+			return nil, err
+		}
+		rgba, err := rgbaFromImage(img)
+		if err != nil {
+			return nil, err
+		}
+		return &FrameResult{
+			Width:    w.Width,
+			Height:   w.Height,
+			Duration: 0,
+			RGBA:     rgba,
+		}, nil
+	}
+	img, duration, err := w.FrameAt(index, simple_webp.FrameOptions{})
+	if err != nil {
+		return nil, err
+	}
+	rgba, err := rgbaFromImage(img)
+	if err != nil {
+		return nil, err
+	}
+	return &FrameResult{
+		Width:    w.Width,
+		Height:   w.Height,
+		Duration: duration,
+		RGBA:     rgba,
+	}, nil
+}
+
+// FrameInfoResult 是一帧的容器元数据与码流位置，不涉及像素解码。
+// Offset 与 Length 均以解析时的 WebP 流为基准，指向 VP8/VP8L 或 ALPH 载荷
+// 的首字节（不含 8 字节 chunk 头）。
+//
+// FrameInfoResult holds one frame's container metadata and bitstream location
+// without decoding pixels. Offsets and lengths refer to the parsed WebP stream
+// and point at the first payload byte after the 8 byte chunk header.
+type FrameInfoResult struct {
+	X, Y          int
+	Width, Height int
+	Duration      int
+	Blend         bool
+	Dispose       bool
+	Lossless      bool
+	HasAlpha      bool
+	DataOffset    int64
+	DataLength    int64
+	AlphaOffset   int64
+	AlphaLength   int64
+}
+
+// FrameIndex 返回动画每一帧的元数据与码流位置，不解码像素；非动画文件返回错误。
+//
+// FrameIndex returns every animation frame's metadata and bitstream location
+// without decoding pixels; a non-animated file is an error.
+func FrameIndex(data []byte) ([]*FrameInfoResult, error) {
+	w, err := simple_webp.ParseWebpBytes(data)
+	if err != nil {
+		return nil, err
+	}
+	infos, err := w.FrameIndex()
+	if err != nil {
+		return nil, err
+	}
+	out := make([]*FrameInfoResult, len(infos))
+	for i, info := range infos {
+		out[i] = &FrameInfoResult{
+			X:           info.X,
+			Y:           info.Y,
+			Width:       info.Width,
+			Height:      info.Height,
+			Duration:    info.Duration,
+			Blend:       info.Blend,
+			Dispose:     info.Dispose,
+			Lossless:    info.Lossless,
+			HasAlpha:    info.HasAlpha,
+			DataOffset:  info.DataOffset,
+			DataLength:  int64(info.DataLength),
+			AlphaOffset: info.AlphaOffset,
+			AlphaLength: int64(info.AlphaLength),
+		}
+	}
+	return out, nil
+}
+
 // Info 读取尺寸与标志位，不解码像素。
 //
 // Info reads the dimensions and flags without decoding pixels.
@@ -152,6 +256,10 @@ func Info(data []byte) (*InfoResult, error) {
 	w, err := simple_webp.ParseWebpBytes(data)
 	if err != nil {
 		return nil, err
+	}
+	frameCount := 0
+	if w.HasAnimation {
+		frameCount = len(w.ANMFs)
 	}
 	return &InfoResult{
 		Width:        w.Width,
@@ -161,7 +269,7 @@ func Info(data []byte) (*InfoResult, error) {
 		HasICC:       w.ICCP != nil,
 		HasEXIF:      w.EXIF != nil,
 		HasXMP:       w.XMP != nil,
-		FrameCount:   len(w.ANMFs),
+		FrameCount:   frameCount,
 	}, nil
 }
 

@@ -60,7 +60,7 @@ chunk 化、原始字节保留、可字节级回写。
 | VP8L 无损解码 | ✅ | 4 种变换（predictor/color/subtract-green/color-indexing）、meta-Huffman、LZ77、color cache |
 | VP8 有损解码 | ✅ | bool 解码器、关键帧头、分区、系数树、16x16/8x8/4x4 预测、WHT+IDCT、loop filter |
 | ALPH 透明通道 | ✅ | 未压缩（3 种行滤波）与 VP8L 压缩两种 alpha |
-| 动画 | ✅ | `ANIM`/`ANMF`，dispose/blend 合成；`FrameAt` 只合成到指定帧，不克隆中间帧 |
+| 动画 | ✅ | `ANIM`/`ANMF`，dispose/blend 合成；`FrameIndex` 不解码像素给出逐帧元数据与码流偏移/长度；整画布且不混合的帧由 `FrameAt`/`DecodeOptions{Frame}` 直接解码 |
 | image 接口 | ✅ | `ToImage()`、`*Webp` 实现 `image.Image`、`image.RegisterFormat("webp", ...)`；有损图可输出 `PixelFormatYCbCr`；`DecodeWebp` 直接从 `io.Reader` 解码，`DecodeInto` 可复用调用方缓冲 |
 | 元数据编辑 | ✅ | 追加 `ICCP`/`EXIF`/`XMP ` 后回写，**不重编码像素**，未改动时字节级还原；新 chunk 按类型落到规范位置 |
 | 容器编辑 | ✅ | `NewWebp` + `SetImage` 从零构造，`AddFrame`/`RemoveFrame` 编辑动画，`DeleteRawChunk` 删已消费 chunk，`InvalidateCache` 清解码缓存 |
@@ -138,8 +138,33 @@ for i, f := range frames {
 `Frames` 会按像素预算拒绝过大的画布（返回 `ErrImageTooLarge`）；因为它一次性返回
 全部帧，还会用 `FrameOptions.MaxTotalPixels` 约束「画布像素 × 帧数」总量。
 `FramesWith(FrameOptions{...})` 可以同时设置两者，画布在分配任何像素缓冲之前就被检查。
-只要某一帧时用 `FrameAt(i, FrameOptions{})`：它顺序合成到第 i 帧就停，不克隆中间画布；
+`FrameAt(i, FrameOptions{})` 与 `DecodeOptions{Frame:i}` 用于按帧号取帧；
 `AnimationInfo()` 一次给出画布尺寸、循环次数、背景色与帧数。
+
+按帧号取某一帧时可以直接寻址：
+
+```go
+frame, duration, err := w.FrameAt(20, simple_webp.FrameOptions{})
+img, err := w.ToImageWith(simple_webp.DecodeOptions{Frame: 20})
+index, err := w.FrameIndex() // 只读容器元数据，不解码像素
+```
+
+解析容器时会扫描每个 `ANMF`，因此索引（`X`/`Y`、尺寸、时长、blend/dispose、
+VP8/VP8L 类型、alpha，以及 `VP8`/`VP8L` 与 `ALPH` 载荷的绝对偏移和长度）不需要
+解码像素就能拿到。`FrameIndex` 描述的是解析时的输入流：解析后追加的帧偏移为 0，
+之后的编辑不会重算偏移。
+
+`FrameAt` 与 `DecodeOptions{Frame}` 在帧覆盖整块画布（`X=Y=0`、帧尺寸等于画布）
+且 `Blend=false` 时走直接路径：只解码该帧的码流，因为它会覆盖画布上的每个像素。
+部分矩形、混合、alpha 合成与 dispose 仍走顺序合成，像素结果与 `Frames` 一致。
+`FrameAt` 的 `MaxTotalPixels` 仍按前 `i+1` 帧计算。每帧解码器的像素预算是调用方
+预算、画布像素数与帧头声明像素数三者中的最小值。VP8/VP8L 的尺寸必须与 ANMF 帧头
+一致；尺寸不符或超出预算的帧在分配任何像素缓冲之前就被拒绝。VP8X 的动画标志位
+（`HasAnimation`）对所有动画入口都是准绳；没有该标志位的游离 ANMF 不视为动画。
+
+索引只存在于内存，不写任何自定义 chunk，浏览器与其它标准 WebP 读取器仍按普通
+动画播放。按帧号取是读取侧的操作（Go 读取器、WASM 读取器或服务端抽帧），HTML 的
+`<img>` 只能整段播放。动态 WebP 没有逐帧 EXIF/XMP，逐帧业务元数据应放在 sidecar 中。
 
 ### 从流里直接解码
 
@@ -222,6 +247,10 @@ w.InvalidateCache()     // 直接改过解析结构体后清解码缓存
 out, err := w.MarshalBytes()
 ```
 
+`AddFrame`/`RemoveFrame` 与读帧入口（`FrameAt`、`Frames`、`FrameIndex`、
+`AnimationInfo`、`Image`、`At`）由容器的读写锁串行化，可以并发调用。直接修改
+导出的结构体字段仍需调用方自行同步；改过像素后调用 `InvalidateCache`。
+
 ### 编码
 
 ```go
@@ -277,10 +306,16 @@ func (c *myChunk) Parse(chunk *simple_webp.RawChunk) error { c.Data = chunk.Data
     （失败返回 `{ error }`；动画取第一帧）
   - `webpDecodeFrames(bytes) -> [ { width, height, duration, rgba }, … ]`
     （全部动画帧，按画布尺寸；静态图返回一帧）
+  - `webpDecodeFrame(bytes, index) -> { width, height, duration, rgba }`
+    （按从 0 起的帧号取一帧；静态图只接受 0）
+  - `webpFrameIndex(bytes) -> [ { x, y, width, height, duration, blend,
+    dispose, lossless, hasAlpha, dataOffset, dataLength, alphaOffset,
+    alphaLength }, … ]`（逐帧元数据与解析流中的码流偏移，不解码像素；
+    静态图返回错误）
   - `webpInfo(bytes) -> { width, height, hasAlpha, hasAnimation, hasICC,
     hasEXIF, hasXMP, frameCount }`（不解码像素；VP8X 标志位 + 帧数）
-  - `bytes` 可传 `Uint8Array` 或 `ArrayBuffer`；`rgba` 为直通 alpha 的
-    `Uint8Array`，须同步消费（Go 托管内存）。
+  - `bytes` 可传 `Uint8Array` 或 `ArrayBuffer`；其他 JS 类型统一返回 `{ error }`，
+    不抛异常、不终止实例。`rgba` 为直通 alpha 的 `Uint8Array`，须同步消费（Go 托管内存）。
 - 解码覆盖完整扩展格式：VP8X alpha（无损与有损 `VP8X+ALPH`）、动画（`VP8X+ANIM+ANMF`），
   以及 ICC/EXIF/XMP 元数据标志。完整示例：`wasm/example/index.html` 与 `wasm/README.md`。
 
@@ -300,7 +335,7 @@ simple-webp/
 ├── decode.go      ToImage / ToImageWith / 有损无损调度 / YCbCr 输出
 ├── alpha.go       ALPH 解压、alpha 行滤波逆变换、合成
 ├── alpha_encode.go  ALPH 载荷：过滤与 VP8L 压缩
-├── animation.go   ANMF 帧合成（blend / dispose）、FrameAt / AnimationInfo
+├── animation.go   ANMF 帧合成（blend / dispose）、FrameAt 快路径 / FrameIndex / AnimationInfo
 ├── animation_encode.go  动图编码（VP8X + ANIM + ANMF）
 ├── vp8.go         VP8 → NRGBA（9:3:3:1 fancy upsampling + BT.601 定点转换）
 ├── image.go       image.RegisterFormat / Decode / DecodeConfig / image.Image
@@ -345,6 +380,16 @@ Windows / amd64，`go test -run XXX -bench . -benchtime 200ms`，本系列容器
 
 > 以上数字来自本机一次运行并做了取整；早先与 libwebp 的对比测于另一台机器，本环境
 > 没有 `cwebp`/`dwebp`，因此不再复述那组数字。
+
+41 帧、451×451 动画上的按帧访问（`FrameAt(40)`，`-benchtime=200ms -count=3`，
+Windows/amd64）：
+
+| 路径 | 每次耗时 |
+|---|---|
+| 整画布、`Blend=false`（直接解码） | **2.5 ms** |
+| 整画布、`Blend=true`（顺序合成） | 129 ms |
+
+同一动画上 `FrameIndex` 约 2 µs、一次分配。
 
 无损解码仍慢于参考实现（Huffman 逐位解码，尚未加查表快路径）。无损编码现在会试写
 颜色变换、颜色缓存与 meta-Huffman 几种写法再取最短，因此比过去慢、输出更小；与
@@ -464,6 +509,9 @@ libwebp `WebPIDecoder` 那样「边追加边解码」的增量接口，也没有
 - `Frames` 在分配画布之前按像素预算检查 VP8X 声明的画布，并用
   `FrameOptions.MaxTotalPixels` 约束「画布 × 帧数」的像素总量：16383×16383 的画布
   配一帧 1×1，会在分配之前被拒绝。
+- `Frames`/`FrameAt` 还把每帧解码器上限收紧到调用方预算、画布像素数与 ANMF 帧头
+  声明像素数的最小值，并在分配之前核对 VP8/VP8L 头宽高与 ANMF 帧头是否一致：
+  16×16 的画布无法诱导解码器分配 11584×11584 的帧平面。
 - 已用 `TestToImageWithDefaultBudget` 单测 + 单 worker fuzz 验证：最大声明头被零分配拒绝，
   不会触发 OOM。
 

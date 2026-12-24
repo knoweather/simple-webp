@@ -117,8 +117,10 @@ func DecodeConfig(r io.Reader) (image.Config, error) {
 // image.Image implementation of Webp. The first call triggers the full
 // decode; later calls reuse the same result, including any error.
 func (w *Webp) Image() (image.Image, error) {
+	w.RLock()
+	defer w.RUnlock()
 	w.Once.Do(func() {
-		w.img, w.imgErr = w.ToImage()
+		w.img, w.imgErr = w.toImageWithLocked(DecodeOptions{})
 	})
 	return w.img, w.imgErr
 }
@@ -128,6 +130,8 @@ func (w *Webp) Image() (image.Image, error) {
 // Bounds implements image.Image: it returns the canvas rectangle of the file
 // (origin at (0,0), size taken from the header).
 func (w *Webp) Bounds() image.Rectangle {
+	w.RLock()
+	defer w.RUnlock()
 	return image.Rect(0, 0, w.Width, w.Height)
 }
 

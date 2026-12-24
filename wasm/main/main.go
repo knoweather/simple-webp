@@ -4,8 +4,9 @@
 //
 //	GOOS=js GOARCH=wasm go build -o main.wasm ./wasm/main
 //
-// produces a module that, once instantiated, exposes webpDecode / webpInfo on
-// the global object (see the wasm package's Register).
+// produces a module that, once instantiated, exposes webpDecode,
+// webpDecodeFrames, webpDecodeFrame, webpFrameIndex and webpInfo on the global
+// object (see the wasm package's Register).
 package main
 
 import "github.com/knoweather/simple-webp/wasm"

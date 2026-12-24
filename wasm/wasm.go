@@ -9,34 +9,50 @@
 // never encodes, with no libwebp and no cgo. See wasm/README.md for the build.
 package wasm
 
-import "syscall/js"
+import (
+	"errors"
+	"syscall/js"
+)
 
 // Register 在 JavaScript 全局对象上安装 WebP 解码函数：
 //
-//	webpDecode(bytes)        -> { width, height, hasAlpha, hasAnimation, rgba } | { error }
-//	webpDecodeFrames(bytes)  -> [ { width, height, duration, rgba }, ... ]       | { error }
-//	webpInfo(bytes)          -> { width, height, hasAlpha, hasAnimation,
-//	                              hasICC, hasEXIF, hasXMP, frameCount }          | { error }
+//	webpDecode(bytes)              -> { width, height, hasAlpha, hasAnimation, rgba } | { error }
+//	webpDecodeFrames(bytes)        -> [ { width, height, duration, rgba }, ... ]       | { error }
+//	webpDecodeFrame(bytes, index)  -> { width, height, duration, rgba }                | { error }
+//	webpFrameIndex(bytes)          -> [ { x, y, width, height, duration, blend, dispose,
+//	                                     lossless, hasAlpha, dataOffset, dataLength,
+//	                                     alphaOffset, alphaLength }, ... ]             | { error }
+//	webpInfo(bytes)                -> { width, height, hasAlpha, hasAnimation,
+//	                                    hasICC, hasEXIF, hasXMP, frameCount }          | { error }
 //
 // bytes 可为 Uint8Array 或 ArrayBuffer。rgba 是直通 alpha 像素的 Uint8Array
 // （行优先，Width*Height*4 字节）。调用方必须同步消费它，例如
 // new ImageData(new Uint8ClampedArray(res.rgba), w, h)；其底层内存由 Go 管理，
-// 不得跨 wasm 调用持有引用。
+// 不得跨 wasm 调用持有引用。webpDecodeFrame 的 index 从 0 起；静态图只接受 0。
+// webpFrameIndex 只解析容器元数据，不解码像素；静态图会返回错误。
 //
 // Register installs the WebP decode functions on the JavaScript global object:
 //
-//	webpDecode(bytes)        -> { width, height, hasAlpha, hasAnimation, rgba } | { error }
-//	webpDecodeFrames(bytes)  -> [ { width, height, duration, rgba }, ... ]       | { error }
-//	webpInfo(bytes)          -> { width, height, hasAlpha, hasAnimation,
-//	                              hasICC, hasEXIF, hasXMP, frameCount }          | { error }
+//	webpDecode(bytes)              -> { width, height, hasAlpha, hasAnimation, rgba } | { error }
+//	webpDecodeFrames(bytes)        -> [ { width, height, duration, rgba }, ... ]       | { error }
+//	webpDecodeFrame(bytes, index)  -> { width, height, duration, rgba }                | { error }
+//	webpFrameIndex(bytes)          -> [ { x, y, width, height, duration, blend, dispose,
+//	                                     lossless, hasAlpha, dataOffset, dataLength,
+//	                                     alphaOffset, alphaLength }, ... ]             | { error }
+//	webpInfo(bytes)                -> { width, height, hasAlpha, hasAnimation,
+//	                                    hasICC, hasEXIF, hasXMP, frameCount }          | { error }
 //
 // bytes may be a Uint8Array or an ArrayBuffer. rgba is a Uint8Array of
 // straight-alpha pixels (row-major, Width*Height*4). Consume it synchronously
 // (e.g. new ImageData(new Uint8ClampedArray(res.rgba), w, h)); the backing
-// memory is Go-managed and must not be retained across wasm calls.
+// memory is Go-managed and must not be retained across wasm calls. The index of
+// webpDecodeFrame is zero based; a still image only accepts 0. webpFrameIndex
+// parses container metadata without decoding pixels; a still image is an error.
 func Register() {
 	js.Global().Set("webpDecode", js.FuncOf(decodeFunc))
 	js.Global().Set("webpDecodeFrames", js.FuncOf(decodeFramesFunc))
+	js.Global().Set("webpDecodeFrame", js.FuncOf(decodeFrameFunc))
+	js.Global().Set("webpFrameIndex", js.FuncOf(frameIndexFunc))
 	js.Global().Set("webpInfo", js.FuncOf(infoFunc))
 }
 
@@ -97,6 +113,74 @@ func decodeFramesFunc(_ js.Value, args []js.Value) any {
 	return arr
 }
 
+// decodeFrameFunc 是 webpDecodeFrame 的 JS 回调：index 从 0 起，缺少入参、
+// 参数类型不对或解码失败时返回 { error } 对象。
+//
+// decodeFrameFunc backs the webpDecodeFrame JS callback: index is zero based;
+// missing arguments, a non-numeric index or a decode failure return an
+// { error } object.
+func decodeFrameFunc(_ js.Value, args []js.Value) any {
+	if len(args) < 2 {
+		return errObj("webpDecodeFrame: missing input bytes or frame index")
+	}
+	data, e := bytesFromJS(args[0])
+	if e != nil {
+		return errObj(e.Error())
+	}
+	if args[1].Type() != js.TypeNumber {
+		return errObj("webpDecodeFrame: frame index must be a number")
+	}
+	frame, e := DecodeFrame(data, args[1].Int())
+	if e != nil {
+		return errObj(e.Error())
+	}
+	out := js.Global().Get("Object").New()
+	out.Set("width", frame.Width)
+	out.Set("height", frame.Height)
+	out.Set("duration", frame.Duration)
+	out.Set("rgba", bytesToJS(frame.RGBA))
+	return out
+}
+
+// frameIndexFunc 是 webpFrameIndex 的 JS 回调：返回逐帧元数据与码流偏移数组，
+// 不解码像素；缺少入参、解析失败或文件不是动画时返回 { error } 对象。
+//
+// frameIndexFunc backs the webpFrameIndex JS callback: it returns an array of
+// per-frame metadata and bitstream offsets without decoding pixels; missing
+// arguments, a parse failure or a non-animated file return an { error } object.
+func frameIndexFunc(_ js.Value, args []js.Value) any {
+	if len(args) < 1 {
+		return errObj("webpFrameIndex: missing input bytes")
+	}
+	data, e := bytesFromJS(args[0])
+	if e != nil {
+		return errObj(e.Error())
+	}
+	infos, e := FrameIndex(data)
+	if e != nil {
+		return errObj(e.Error())
+	}
+	arr := js.Global().Get("Array").New(len(infos))
+	for i, info := range infos {
+		o := js.Global().Get("Object").New()
+		o.Set("x", info.X)
+		o.Set("y", info.Y)
+		o.Set("width", info.Width)
+		o.Set("height", info.Height)
+		o.Set("duration", info.Duration)
+		o.Set("blend", info.Blend)
+		o.Set("dispose", info.Dispose)
+		o.Set("lossless", info.Lossless)
+		o.Set("hasAlpha", info.HasAlpha)
+		o.Set("dataOffset", info.DataOffset)
+		o.Set("dataLength", info.DataLength)
+		o.Set("alphaOffset", info.AlphaOffset)
+		o.Set("alphaLength", info.AlphaLength)
+		arr.SetIndex(i, o)
+	}
+	return arr
+}
+
 // infoFunc 是 webpInfo 的 JS 回调：只读出容器级元数据，不解码像素；
 // 缺少入参或解析失败时返回 { error } 对象。
 //
@@ -127,15 +211,25 @@ func infoFunc(_ js.Value, args []js.Value) any {
 	return out
 }
 
-// bytesFromJS 把 JS 的 Uint8Array / ArrayBuffer 拷贝进 Go 字节切片。
+// bytesFromJS 把 JS 的 Uint8Array / ArrayBuffer 拷贝进 Go 字节切片。其他
+// 类型（字符串、数字、null、普通对象、ArrayBufferView 等）返回错误，而不是
+// 读取 Length 导致回调内抛异常并终止整个 WASM 实例。
 //
-// bytesFromJS copies a JS Uint8Array / ArrayBuffer into a Go byte slice.
+// bytesFromJS copies a JS Uint8Array / ArrayBuffer into a Go byte slice. Any
+// other type (a string, number, null, plain object, ArrayBufferView, ...)
+// returns an error instead of reading Length and throwing from the callback,
+// which would terminate the whole WASM instance.
 func bytesFromJS(v js.Value) ([]byte, error) {
 	var view js.Value
-	if v.InstanceOf(js.Global().Get("ArrayBuffer")) {
+	if v.Type() != js.TypeObject {
+		return nil, errors.New("webp: input bytes must be a Uint8Array or ArrayBuffer")
+	}
+	if v.InstanceOf(js.Global().Get("Uint8Array")) {
+		view = v
+	} else if v.InstanceOf(js.Global().Get("ArrayBuffer")) {
 		view = js.Global().Get("Uint8Array").New(v)
 	} else {
-		view = v
+		return nil, errors.New("webp: input bytes must be a Uint8Array or ArrayBuffer")
 	}
 	buf := make([]byte, view.Length())
 	js.CopyBytesToGo(buf, view)

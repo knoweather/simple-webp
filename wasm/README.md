@@ -30,7 +30,7 @@ python3 -m http.server 8080
 
 ## JavaScript API
 
-Once `main.wasm` is instantiated with `wasm_exec.js`'s `Go` runtime, three
+Once `main.wasm` is instantiated with `wasm_exec.js`'s `Go` runtime, five
 functions are installed on the global object by `wasm.Register()`:
 
 ```js
@@ -47,10 +47,29 @@ const frames = webpDecodeFrames(bytes);
 //   frame with duration 0. duration is the display time in milliseconds.
 // failure: { error: "..." }
 
+const frame = webpDecodeFrame(bytes, 20);
+// success: { width, height, duration, rgba }
+//   one frame by zero-based index, composited at canvas size. A still image
+//   only accepts index 0.
+// failure: { error: "..." }
+
+const index = webpFrameIndex(bytes);
+// success: [ { x, y, width, height, duration, blend, dispose, lossless,
+//   hasAlpha, dataOffset, dataLength, alphaOffset, alphaLength }, ... ]
+//   per-frame metadata and bitstream offsets in the parsed stream; no pixel
+//   decode. Offsets point at the VP8/VP8L or ALPH payload (after the 8 byte
+//   chunk header). A non-animated file returns { error }.
+// failure: { error: "..." }
+
 const info = webpInfo(bytes);
 // { width, height, hasAlpha, hasAnimation, hasICC, hasEXIF, hasXMP, frameCount }
 //   (no pixel decode). frameCount is 0 for still images.
 ```
+
+`bytes` must be a `Uint8Array` or an `ArrayBuffer`. Any other JavaScript value
+(string, number, `null`, `undefined`, plain object, another typed array, ...)
+returns an `{ error }` object from every entry point without throwing or
+terminating the WASM instance.
 
 `rgba` is a zero-copy view over Go-managed memory. Use it synchronously — e.g.
 `new ImageData(new Uint8ClampedArray(res.rgba), res.width, res.height)` —
@@ -65,7 +84,7 @@ without touching pixels — handy for deciding whether to call `webpDecodeFrames
 
 | File | Purpose |
 |---|---|
-| `wasm/api.go` | framework-independent decode logic (`Decode`, `DecodeFrames`, `Info`) — unit tested on the host |
+| `wasm/api.go` | framework-independent decode logic (`Decode`, `DecodeFrames`, `DecodeFrame`, `FrameIndex`, `Info`) — unit tested on the host |
 | `wasm/wasm.go` | `//go:build js && wasm` `syscall/js` bindings + `Register()` |
 | `wasm/main/main.go` | `//go:build js && wasm` entry point (build target) |
 | `wasm/api_test.go` | host Go tests (no browser needed) |

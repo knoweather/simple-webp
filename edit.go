@@ -55,9 +55,12 @@ func (w *Webp) SetImage(m image.Image, opt *ImageOptions) error {
 	if m == nil {
 		return errors.New("webp: nil image")
 	}
+	w.RLock()
 	if len(w.ANMFs) > 0 {
+		w.RUnlock()
 		return errors.New("webp: cannot set a still image on an animated container")
 	}
+	w.RUnlock()
 	b := m.Bounds()
 	if b.Dx() <= 0 || b.Dy() <= 0 {
 		return errors.New("webp: empty image")
@@ -84,6 +87,9 @@ func (w *Webp) SetImage(m image.Image, opt *ImageOptions) error {
 
 	w.Lock()
 	defer w.Unlock()
+	if len(w.ANMFs) > 0 {
+		return errors.New("webp: cannot set a still image on an animated container")
+	}
 	w.Width, w.Height = b.Dx(), b.Dy()
 	w.VP8, w.VP8L, w.ALPH = src.VP8, src.VP8L, src.ALPH
 	w.HasAlpha = src.HasAlpha
@@ -93,22 +99,25 @@ func (w *Webp) SetImage(m image.Image, opt *ImageOptions) error {
 }
 
 // AddFrame 把一帧追加到动画容器末尾：帧坐标必须为偶数、帧矩形必须落在画布内，
-// 帧内必须有 VP8 或 VP8L 码流。容器里已有静态图像时返回错误，尚未有 ANIM 时
-// 会自动补一个默认的 ANIM。
+// 帧内必须恰有 VP8 或 VP8L 码流，且 VP8L 帧不得再带 ALPH。容器里已有静态
+// 图像时返回错误，尚未有 ANIM 时会自动补一个默认的 ANIM。
 //
 // AddFrame appends a frame to an animated container: the frame position must be
-// even, the frame rectangle must fit the canvas and the frame must carry a VP8
-// or VP8L bitstream. A container that already holds a still image is an error;
-// a missing ANIM chunk is created with default values.
+// even, the frame rectangle must fit the canvas and the frame must carry exactly
+// one VP8 or VP8L bitstream; a VP8L frame must not also carry an ALPH plane. A
+// container that already holds a still image is an error; a missing ANIM chunk
+// is created with default values.
 func (w *Webp) AddFrame(f *ANMF) error {
 	if f == nil {
 		return errors.New("webp: nil frame")
 	}
+	w.Lock()
+	defer w.Unlock()
 	if w.VP8 != nil || w.VP8L != nil {
 		return errors.New("webp: cannot add a frame to a still container")
 	}
-	if f.VP8 == nil && f.VP8L == nil {
-		return errors.New("webp: frame has no image data")
+	if err := validateFramePayload(f); err != nil {
+		return err
 	}
 	if f.Width <= 0 || f.Height <= 0 {
 		return errors.Errorf("webp: frame size %dx%d out of range", f.Width, f.Height)
@@ -120,8 +129,6 @@ func (w *Webp) AddFrame(f *ANMF) error {
 		return errors.Errorf("webp: frame %d,%d %dx%d does not fit the %dx%d canvas", f.X, f.Y, f.Width, f.Height, w.Width, w.Height)
 	}
 
-	w.Lock()
-	defer w.Unlock()
 	if w.ANIM == nil {
 		w.ANIM = &ANIM{}
 	}
@@ -139,12 +146,17 @@ func (w *Webp) AddFrame(f *ANMF) error {
 // ANIM chunk and the animation flag, leaving a container without image data, so
 // a later AddFrame or SetImage has to supply some.
 func (w *Webp) RemoveFrame(i int) error {
+	w.Lock()
+	defer w.Unlock()
 	if i < 0 || i >= len(w.ANMFs) {
 		return errors.Errorf("webp: frame %d out of range (%d frames)", i, len(w.ANMFs))
 	}
-	w.Lock()
-	defer w.Unlock()
-	w.ANMFs = append(w.ANMFs[:i], w.ANMFs[i+1:]...)
+	removed := w.ANMFs[i]
+	last := len(w.ANMFs) - 1
+	copy(w.ANMFs[i:], w.ANMFs[i+1:])
+	w.ANMFs[last] = nil // do not keep the removed frame alive through the slice backing array
+	w.ANMFs = w.ANMFs[:last]
+	delete(w.frameOffsets, removed)
 	if len(w.ANMFs) == 0 {
 		w.ANIM = nil
 		w.HasAnimation = false

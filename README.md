@@ -66,7 +66,7 @@ preserved, byte-exact write back.
 | VP8L lossless decode | ✅ | 4 transforms (predictor/color/subtract-green/color-indexing), meta-Huffman, LZ77, color cache |
 | VP8 lossy decode | ✅ | bool decoder, keyframe header, partitions, coefficient trees, 16x16/8x8/4x4 prediction, WHT+IDCT, loop filter |
 | ALPH transparency | ✅ | uncompressed (3 row filters) and VP8L-compressed alpha |
-| Animation | ✅ | `ANIM`/`ANMF`, dispose/blend compositing, canvas-sized frame sequence, `FrameAt` decodes one frame without cloning the others |
+| Animation | ✅ | `ANIM`/`ANMF`, dispose/blend compositing, canvas-sized frame sequence, per-frame `FrameIndex` metadata (offsets/lengths, no pixel decode), and `FrameAt` / `DecodeOptions{Frame}` direct decoding of a full-canvas non-blended frame |
 | image interface | ✅ | `ToImage()`, `*Webp` implements `image.Image`, `image.RegisterFormat("webp", ...)`, `PixelFormatYCbCr` for lossy stills, `DecodeWebp` decodes straight from an `io.Reader`, `DecodeInto` reuses a caller buffer |
 | Metadata editing | ✅ | rewrite with `ICCP`/`EXIF`/`XMP ` chunks, **pixels never re-encoded**, byte-exact when untouched; new chunks land where the spec puts their type |
 | Container editing | ✅ | `NewWebp` + `SetImage` build a file from scratch, `AddFrame`/`RemoveFrame` edit animations, `DeleteRawChunk` removes consumed chunks, `InvalidateCache` drops the decode cache |
@@ -226,6 +226,12 @@ w.InvalidateCache()            // after mutating parsed structs directly
 out, err := w.MarshalBytes()
 ```
 
+`AddFrame` and `RemoveFrame` are serialized with frame readers (`FrameAt`,
+`Frames`, `FrameIndex`, `AnimationInfo`, `Image` and `At`) by the container's
+read-write lock, so those calls may run concurrently. Direct mutation of the
+exported structs still needs external synchronization; call `InvalidateCache`
+after changing pixels.
+
 ### Animation
 
 ```go
@@ -239,6 +245,40 @@ for i, f := range frames {
 and because it returns every frame at once it also bounds `canvas pixels ×
 frames` through `FrameOptions.MaxTotalPixels`; `FramesWith(FrameOptions{...})`
 sets both, and the canvas is checked before any pixel buffer is allocated.
+
+To take one frame by number, address it directly:
+
+```go
+frame, duration, err := w.FrameAt(20, simple_webp.FrameOptions{})
+img, err := w.ToImageWith(simple_webp.DecodeOptions{Frame: 20})
+index, err := w.FrameIndex() // metadata and bitstream offsets, no pixels
+```
+
+`ANMF` frames are scanned while the container is parsed, so the index (`X`/`Y`,
+size, duration, blend/dispose, VP8 vs VP8L, alpha, and the absolute offset and
+length of the `VP8`/`VP8L` and `ALPH` payloads) is available without decoding
+pixels. `FrameIndex` describes the stream that was parsed: frames added after
+parsing report offset 0, and offsets are not rewritten for later edits.
+
+`FrameAt` and `DecodeOptions{Frame}` use a direct path when the frame covers the
+whole canvas (`X=Y=0`, frame size equals canvas) and `Blend=false`: only that
+frame's bitstream is decoded, because it overwrites every canvas pixel. For
+partial rectangles, blending, alpha compositing, and dispose they fall back to
+the sequential path, producing the same pixels as `Frames`. `FrameAt` still
+charges `MaxTotalPixels` over the first `i+1` frames. Each frame decoder's
+pixel budget is the smallest of the caller's budget, the canvas pixels and the
+frame header's declared pixels. The VP8/VP8L dimensions must equal the ANMF
+header; a mismatch or an over-budget frame is rejected before any pixel buffer
+is allocated. The VP8X animation flag (`HasAnimation`) is authoritative for
+every animation entry point; stray ANMF chunks without that flag are not
+treated as an animation.
+
+The index is in memory only: no custom chunk is written, so browsers and other
+standard WebP readers still play the file as a normal animation. Frame
+selection is a reader-side operation (Go, the WASM reader, or a server-side
+extraction), not something an HTML `<img>` can do for a single frame. Dynamic
+WebP has no per-frame EXIF/XMP; per-frame business metadata belongs in a
+sidecar.
 
 ### Encode
 
@@ -299,10 +339,17 @@ scope.
     (returns `{ error }` on failure; first frame for animations)
   - `webpDecodeFrames(bytes) -> [ { width, height, duration, rgba }, … ]`
     (all animation frames at canvas size; a still image yields one frame)
+  - `webpDecodeFrame(bytes, index) -> { width, height, duration, rgba }`
+    (one animation frame by zero-based index; a still image accepts index 0)
+  - `webpFrameIndex(bytes) -> [ { x, y, width, height, duration, blend,
+    dispose, lossless, hasAlpha, dataOffset, dataLength, alphaOffset,
+    alphaLength }, … ]` (per-frame metadata and bitstream offsets in the parsed
+    stream, no pixel decode; a still image is an error)
   - `webpInfo(bytes) -> { width, height, hasAlpha, hasAnimation, hasICC,
     hasEXIF, hasXMP, frameCount }` (no pixel decode; VP8X flags + frame count)
   - `bytes` may be a `Uint8Array` or `ArrayBuffer`; `rgba` is a straight-alpha
-    `Uint8Array` that must be consumed synchronously (Go-managed memory).
+    `Uint8Array` that must be consumed synchronously (Go-managed memory). Any
+    other JS type returns `{ error }` without throwing or killing the instance.
 - Decoding covers the full extended format: VP8X alpha (lossless and lossy
   `VP8X+ALPH`), animation (`VP8X+ANIM+ANMF`), and the ICC/EXIF/XMP metadata
   flags. Full demo: `wasm/example/index.html` and `wasm/README.md`.
@@ -320,7 +367,7 @@ container_write.go  RIFF assembly shared by the encoders
 decode.go      ToImage / ToImageWith / lossy & lossless dispatch / YCbCr output
 alpha.go       ALPH inflate, alpha row-filter inverse transform, compositing
 alpha_encode.go  ALPH payload: filtering and VP8L compression of alpha
-animation.go   ANMF frame compositing (blend / dispose), FrameAt / AnimationInfo
+animation.go   ANMF frame compositing (blend / dispose), FrameAt fast path / FrameIndex / AnimationInfo
 animation_encode.go  animation writer (VP8X + ANIM + ANMF)
 vp8.go         VP8 → NRGBA (9:3:3:1 fancy upsampling + fixed-point BT.601)
 image.go       image.RegisterFormat / Decode / DecodeConfig / image.Image
@@ -364,6 +411,16 @@ the container and encoder work in this series:
 > are rounded; earlier libwebp comparisons were measured on a different machine
 > and are not reproduced here because `cwebp`/`dwebp` are not available in this
 > environment.
+
+Frame access on a 41-frame, 451×451 animation (`FrameAt(40)`, `-benchtime=200ms
+-count=3`, Windows/amd64):
+
+| Path | Time per call |
+|---|---|
+| full-canvas, `Blend=false` (direct decode) | **2.5 ms** |
+| full-canvas, `Blend=true` (sequential composite) | 129 ms |
+
+`FrameIndex` on the same animation costs about 2 µs and one allocation.
 
 Lossless decoding is slower than the reference (bit-by-bit Huffman, no
 table-driven fast path yet); core VP8 decoding is slower after the loop filter
@@ -543,6 +600,10 @@ budget **after reading the header and before allocating pixel buffers**:
 - `Frames` checks the VP8X canvas against the budget before allocating it and
   bounds the total `canvas × frames` pixels, so a 16383×16383 canvas carrying a
   1×1 frame is rejected without the allocation
+- `Frames`/`FrameAt` also cap every frame decoder at the smallest of the caller
+  budget, the canvas pixels and the ANMF-declared frame pixels, and check the
+  VP8/VP8L header dimensions against the ANMF header before allocating: a
+  16×16 canvas cannot be made to allocate a 11584×11584 frame plane
 - covered by `TestToImageWithDefaultBudget` and single-worker fuzzing: the
   worst-case bogus header is rejected with zero allocations, no OOM
 

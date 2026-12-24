@@ -57,6 +57,12 @@ type riffChunk struct {
 	// pad is the padding byte read for an odd payload length; the spec requires
 	// zero and strict parsing checks it.
 	pad byte
+	// payloadOffset 是载荷首字节在解析流中的绝对偏移，由 ParseWebp 填写；
+	// 直接读过字节建出来的 chunk 保持 0。
+	// payloadOffset is the absolute offset of the payload's first byte in the
+	// parsed stream, filled in by ParseWebp; chunks built from bytes directly
+	// keep zero.
+	payloadOffset int64
 }
 
 // validFourCC reports whether every byte of the code is printable ASCII.

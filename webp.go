@@ -74,6 +74,14 @@ type Webp struct {
 	// natively, in file order.
 	chunks []*riffChunk
 
+	// frameOffsets 记录从输入流解析出的每帧的 ANMF 载荷绝对偏移，
+	// 供 FrameIndex 定位码流；解析后追加的帧没有条目，报告偏移 0。
+	// frameOffsets records the absolute offset of the ANMF payload of every
+	// frame parsed from the input stream, so FrameIndex can locate the
+	// bitstream; frames appended after parsing have no entry and report a zero
+	// offset.
+	frameOffsets map[*ANMF]int64
+
 	// origChunks 按原始顺序保存文件的全部 chunk（包括已消费和已删除的），
 	// 使 WriteTo 能忠实重现整个流；两个并行切片记录每个 chunk 的状态。
 	// origChunks keeps every chunk of the file in its original order,
@@ -193,6 +201,12 @@ func ParseWebpWith(r io.Reader, opt ParseOptions) (*Webp, error) {
 
 	var w = &Webp{maxChunkSize: opt.MaxChunkSize}
 	for {
+		// 记下每个 chunk 载荷在流中的绝对偏移；readRiffChunk 读到的是
+		// 8 字节头加载荷，因此载荷起点是读之前的计数加 8。
+		// Record the absolute payload offset of every chunk; readRiffChunk
+		// consumes the 8 byte header and the payload, so the payload starts at
+		// the byte count before the read plus 8.
+		start := cr.n
 		c, err := readRiffChunk(src, w.maxChunkSize)
 		if err != nil {
 			if errors.Is(err, io.EOF) {
@@ -200,6 +214,7 @@ func ParseWebpWith(r io.Reader, opt ParseOptions) (*Webp, error) {
 			}
 			return nil, err
 		}
+		c.payloadOffset = start + 8
 		w.chunks = append(w.chunks, c)
 	}
 	if len(w.chunks) == 0 {
@@ -316,6 +331,10 @@ func (w *Webp) parseOne(c *riffChunk) (bool, error) {
 			return false, err
 		}
 		w.ANMFs = append(w.ANMFs, frame)
+		if w.frameOffsets == nil {
+			w.frameOffsets = make(map[*ANMF]int64)
+		}
+		w.frameOffsets[frame] = c.payloadOffset
 		w.markOrigConsumed(c)
 		return true, nil
 	case ICCPChunk:
@@ -557,6 +576,7 @@ func (w *Webp) DeleteRawChunk(name FourCC) int {
 	case ANMFChunk:
 		if n := len(w.ANMFs); n > 0 {
 			w.ANMFs = nil
+			w.frameOffsets = nil
 			removed += n
 			w.clearFlag(FlagAnimation)
 			w.HasAnimation = false
@@ -767,6 +787,9 @@ func (w *Webp) AddRawChunk(name FourCC, data []byte) error {
 		frame := ANMF{maxChunkSize: w.maxChunkSize}
 		if err := frame.Parse(&RawChunk{Name: name, Data: data}); err != nil {
 			return errors.Wrapf(err, "webp: the %q payload is not a valid frame (use AddFrame instead)", string(name))
+		}
+		if err := validateFramePayload(&frame); err != nil {
+			return err
 		}
 	}
 	c := &riffChunk{name: name, data: data}

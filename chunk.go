@@ -531,6 +531,29 @@ func (a *ANMF) Parse(c *RawChunk) error {
 	return nil
 }
 
+// validateFramePayload 校验一帧的码流组合：必须恰有 VP8 或 VP8L 之一，且
+// VP8L 自带 alpha，不得再挂独立的 ALPH 平面。AddFrame、帧序列化与原始 ANMF
+// 插入共用这条规则。
+//
+// validateFramePayload checks a frame's bitstream combination: it must carry
+// exactly one of VP8 or VP8L, and a VP8L bitstream already carries alpha, so it
+// must not have a separate ALPH plane. AddFrame, frame serialization and raw
+// ANMF insertion share this rule.
+func validateFramePayload(a *ANMF) error {
+	if a == nil {
+		return errors.New("webp: nil frame")
+	}
+	switch {
+	case a.VP8 == nil && a.VP8L == nil:
+		return errors.New("webp: frame has no image data")
+	case a.VP8 != nil && a.VP8L != nil:
+		return errors.New("webp: frame carries both VP8 and VP8L bitstreams")
+	case a.VP8L != nil && a.ALPH != nil:
+		return errors.New("webp: a VP8L frame cannot carry an ALPH plane")
+	}
+	return nil
+}
+
 // data 把这一帧重新序列化：16 字节头部后嵌套子 chunk。经过 Parse 的帧按 subs 记录
 // 的原始顺序逐个写出，未知类型与对应结构体为 nil 的子 chunk 用原始载荷原样写回；
 // 原始流里没有、但已被赋值的新结构体（例如解析后补上的 ALPH）追加在最后，顺序为
@@ -552,6 +575,9 @@ func (a *ANMF) Parse(c *RawChunk) error {
 // silently, and the duration and the dimensions are 24 bit fields. Those cases
 // are errors rather than a file whose meaning quietly changed.
 func (a *ANMF) data() ([]byte, error) {
+	if err := validateFramePayload(a); err != nil {
+		return nil, err
+	}
 	if a.X < 0 || a.Y < 0 || a.X%2 != 0 || a.Y%2 != 0 {
 		return nil, errors.Errorf("webp: frame position %d,%d must be even and non-negative", a.X, a.Y)
 	}
