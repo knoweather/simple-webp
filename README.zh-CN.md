@@ -589,6 +589,8 @@ go test -fuzz FuzzParseWebp   # fuzz（目标：不 panic、不 OOM）
   机制、取舍与实测数据，含当前性能数字）
 - [`docs/lossy-optimization-guide.md`](docs/lossy-optimization-guide.md)：有损编码优化
   指南（有损编码维护说明）
+- [`docs/test-report.md`](docs/test-report.md)：`asm` 分支测试报告（静态检查、本机三套
+  构建、跨架构构建与 QEMU 实跑、解码内核覆盖矩阵）
 
 ---
 

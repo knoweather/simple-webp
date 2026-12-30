@@ -713,6 +713,9 @@ dependency.
   including the current performance numbers)
 - [`docs/lossy-optimization-guide.md`](docs/lossy-optimization-guide.md):
   maintainer guide to the lossy encoder changes
+- [`docs/test-report.md`](docs/test-report.md): the `asm` branch test
+  report (static checks, three host builds, cross-architecture builds and
+  QEMU runs, decode coverage matrix)
 
 ---
 
