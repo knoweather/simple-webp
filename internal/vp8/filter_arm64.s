@@ -1,0 +1,424 @@
+//go:build arm64 && !purego
+
+#include "textflag.h"
+
+// 普通环路滤波 filter246 的 NEON 内核：每次 8 条独立的边（n=16 时做两组），
+// 全部运算在 8 个有符号 16 位通道里完成；三种模式（陡边两像素 / 4 像素 /
+// 6 像素）的修正量用互斥掩码遮成 0 或原值后累加，最后饱和回 [0,255]。
+//
+// 数据寄存器 V0..V7 = p3..q3，阈值 V8..V10 = level+1、ilevel+1、hlevel，
+// 掩码 V11=mA(陡边)、V12=mB(4 像素)、V13=mC(6 像素)，常量 V20..V28，累加器
+// V19/V29/V30/V31。水平边直接按行装载；垂直边先把八行八字节用 VZIP1 打包、
+// 再用 VTBL 以固定索引表转置成八个采样列向量，算完反向转置写回。
+//
+// NEON kernel of the normal loop filter filter246: eight independent edges per
+// batch (two batches when n=16), all arithmetic in eight signed 16-bit lanes.
+// The deltas of the three modes (steep two-pixel / four-pixel / six-pixel) are
+// masked to zero or kept with mutually exclusive masks and accumulated, then
+// saturated back to [0,255].
+//
+// Data registers V0..V7 = p3..q3, thresholds V8..V10 = level+1, ilevel+1,
+// hlevel, masks V11=mA (steep), V12=mB (four pixel), V13=mC (six pixel),
+// constants V20..V28, accumulators V19/V29/V30/V31. Horizontal edges load
+// straight from rows; vertical edges pack eight rows of eight bytes with
+// VZIP1, transpose them with VTBL and a fixed index table, run the same body
+// and transpose back.
+
+// FILTER246VEC 对 V0..V7 的八条边做一次完整滤波；入口 V8..V10 为阈值，
+// R3 为 fourOrSix 标志；出口 V1..V6 为更新后的 p2..q2（未饱和）。
+// FILTER246VEC filters the eight edges in V0..V7; V8..V10 hold the thresholds
+// and R3 the fourOrSix flag on entry; V1..V6 hold the updated p2..q2
+// (unsaturated) on exit.
+#define FILTER246VEC \
+	VSUB V4.H8, V3.H8, V14.H8 \
+	VABS V14.H8, V14.H8 \
+	VSHL $1, V14.H8, V14.H8 \
+	VSUB V5.H8, V2.H8, V15.H8 \
+	VABS V15.H8, V15.H8 \
+	VSSHR $1, V15.H8, V15.H8 \
+	VADD V14.H8, V15.H8, V14.H8 \
+	VSUB V8.H8, V14.H8, V16.H8 \
+	VSSHR $15, V16.H8, V11.H8 \
+	VSUB V1.H8, V0.H8, V15.H8 \
+	VABS V15.H8, V15.H8 \
+	VSUB V2.H8, V1.H8, V14.H8 \
+	VABS V14.H8, V14.H8 \
+	VSMAX V14.H8, V15.H8, V15.H8 \
+	VSUB V3.H8, V2.H8, V14.H8 \
+	VABS V14.H8, V14.H8 \
+	VSMAX V14.H8, V15.H8, V15.H8 \
+	VSUB V14.H8, V10.H8, V16.H8 \
+	VSSHR $15, V16.H8, V16.H8 \
+	VSUB V4.H8, V5.H8, V14.H8 \
+	VABS V14.H8, V14.H8 \
+	VSMAX V14.H8, V15.H8, V15.H8 \
+	VSUB V14.H8, V10.H8, V17.H8 \
+	VSSHR $15, V17.H8, V17.H8 \
+	VORR V16.B16, V17.B16, V16.B16 \
+	VSUB V5.H8, V6.H8, V14.H8 \
+	VABS V14.H8, V14.H8 \
+	VSMAX V14.H8, V15.H8, V15.H8 \
+	VSUB V6.H8, V7.H8, V14.H8 \
+	VABS V14.H8, V14.H8 \
+	VSMAX V14.H8, V15.H8, V15.H8 \
+	VSUB V9.H8, V15.H8, V14.H8 \
+	VSSHR $15, V14.H8, V14.H8 \
+	VAND V11.B16, V14.B16, V11.B16 \
+	VAND V11.B16, V16.B16, V12.B16 \
+	VEOR V12.B16, V11.B16, V13.B16 \
+	VEOR V11.B16, V11.B16, V11.B16 \
+	VORR V12.B16, V11.B16, V11.B16 \
+	CBZ R3, sixMask \
+	VEOR V12.B16, V12.B16, V12.B16 \
+	VORR V13.B16, V12.B16, V12.B16 \
+	VEOR V13.B16, V13.B16, V13.B16 \
+	B maskDone \
+sixMask: \
+	VEOR V12.B16, V12.B16, V12.B16 \
+maskDone: \
+	VEOR V19.B16, V19.B16, V19.B16 \
+	VEOR V29.B16, V29.B16, V29.B16 \
+	VEOR V30.B16, V30.B16, V30.B16 \
+	VEOR V31.B16, V31.B16, V31.B16 \
+	VSUB V3.H8, V4.H8, V14.H8 \
+	VSUB V5.H8, V2.H8, V15.H8 \
+	VSMAX V21.H8, V15.H8, V15.H8 \
+	VSMIN V20.H8, V15.H8, V15.H8 \
+	VADD V14.H8, V14.H8, V16.H8 \
+	VADD V14.H8, V16.H8, V16.H8 \
+	VADD V15.H8, V16.H8, V17.H8 \
+	VEOR V18.B16, V18.B16, V18.B16 \
+	VORR V17.B16, V18.B16, V18.B16 \
+	VSMAX V21.H8, V18.H8, V18.H8 \
+	VSMIN V20.H8, V18.H8, V18.H8 \
+	VADD V24.H8, V17.H8, V15.H8 \
+	VSSHR $3, V15.H8, V15.H8 \
+	VSMAX V22.H8, V15.H8, V15.H8 \
+	VSMIN V23.H8, V15.H8, V15.H8 \
+	VADD V25.H8, V17.H8, V14.H8 \
+	VSSHR $3, V14.H8, V14.H8 \
+	VSMAX V22.H8, V14.H8, V14.H8 \
+	VSMIN V23.H8, V14.H8, V14.H8 \
+	VAND V11.B16, V14.B16, V14.B16 \
+	VADD V14.H8, V29.H8, V29.H8 \
+	VAND V11.B16, V15.B16, V15.B16 \
+	VADD V15.H8, V30.H8, V30.H8 \
+	VADD V24.H8, V16.H8, V15.H8 \
+	VSSHR $3, V15.H8, V15.H8 \
+	VSMAX V22.H8, V15.H8, V15.H8 \
+	VSMIN V23.H8, V15.H8, V15.H8 \
+	VADD V25.H8, V16.H8, V14.H8 \
+	VSSHR $3, V14.H8, V14.H8 \
+	VSMAX V22.H8, V14.H8, V14.H8 \
+	VSMIN V23.H8, V14.H8, V14.H8 \
+	VADD V26.H8, V15.H8, V17.H8 \
+	VSSHR $1, V17.H8, V17.H8 \
+	VAND V12.B16, V14.B16, V14.B16 \
+	VADD V14.H8, V29.H8, V29.H8 \
+	VAND V12.B16, V15.B16, V15.B16 \
+	VADD V15.H8, V30.H8, V30.H8 \
+	VAND V12.B16, V17.B16, V17.B16 \
+	VADD V17.H8, V31.H8, V31.H8 \
+	VMUL V27.H8, V18.H8, V16.H8 \
+	VADD V16.H8, V16.H8, V17.H8 \
+	VADD V16.H8, V17.H8, V14.H8 \
+	VADD V28.H8, V16.H8, V16.H8 \
+	VADD V28.H8, V17.H8, V17.H8 \
+	VADD V28.H8, V14.H8, V14.H8 \
+	VSSHR $7, V16.H8, V16.H8 \
+	VSSHR $7, V17.H8, V17.H8 \
+	VSSHR $7, V14.H8, V14.H8 \
+	VAND V13.B16, V16.B16, V16.B16 \
+	VADD V16.H8, V19.H8, V19.H8 \
+	VAND V13.B16, V17.B16, V17.B16 \
+	VADD V17.H8, V31.H8, V31.H8 \
+	VAND V13.B16, V14.B16, V14.B16 \
+	VADD V14.H8, V29.H8, V29.H8 \
+	VADD V14.H8, V30.H8, V30.H8 \
+	VADD V19.H8, V1.H8, V1.H8 \
+	VSUB V19.H8, V6.H8, V6.H8 \
+	VADD V31.H8, V2.H8, V2.H8 \
+	VSUB V31.H8, V5.H8, V5.H8 \
+	VADD V29.H8, V3.H8, V3.H8 \
+	VSUB V30.H8, V4.H8, V4.H8
+
+// 初始化阈值与常量向量：R4 是临时寄存器。
+// Initialise the threshold and constant vectors; R4 is scratch.
+#define FILTER246SETUP \
+	MOVD level1+24(FP), R4 \
+	VDUP R4, V8.H8 \
+	MOVD ilevel1+32(FP), R4 \
+	VDUP R4, V9.H8 \
+	MOVD hlevel+40(FP), R4 \
+	VDUP R4, V10.H8 \
+	MOVD $127, R4 \
+	VDUP R4, V20.H8 \
+	MOVD $-128, R4 \
+	VDUP R4, V21.H8 \
+	MOVD $-16, R4 \
+	VDUP R4, V22.H8 \
+	MOVD $15, R4 \
+	VDUP R4, V23.H8 \
+	MOVD $4, R4 \
+	VDUP R4, V24.H8 \
+	MOVD $3, R4 \
+	VDUP R4, V25.H8 \
+	MOVD $1, R4 \
+	VDUP R4, V26.H8 \
+	MOVD $9, R4 \
+	VDUP R4, V27.H8 \
+	MOVD $63, R4 \
+	VDUP R4, V28.H8
+
+// func filter246RowAsmNEON(base *byte, n, stride, level1, ilevel1, hlevel, fourOrSix int)
+TEXT ·filter246RowAsmNEON(SB), NOSPLIT, $0-56
+	MOVD base+0(FP), R0
+	MOVD n+8(FP), R1
+	MOVD stride+16(FP), R2
+	MOVD fourOrSix+48(FP), R3
+	FILTER246SETUP
+	ADD  R2, R2, R4
+	ADD  R4, R4, R4 // R4 = 4*stride
+	LSR  $3, R1, R7 // 每批 8 条边 / batches of eight edges
+	MOVD R0, R6     // 当前批的 q0 列首地址 / q0 column base of current batch
+rowGroup:
+	SUB  R4, R6, R5 // p3 行 / p3 row
+	VLD1 (R5), [V18.B8]
+	VUSHLL $0, V18.B8, V0.H8
+	ADD  R2, R5, R5
+	VLD1 (R5), [V18.B8]
+	VUSHLL $0, V18.B8, V1.H8
+	ADD  R2, R5, R5
+	VLD1 (R5), [V18.B8]
+	VUSHLL $0, V18.B8, V2.H8
+	ADD  R2, R5, R5
+	VLD1 (R5), [V18.B8]
+	VUSHLL $0, V18.B8, V3.H8
+	ADD  R2, R5, R5
+	VLD1 (R5), [V18.B8]
+	VUSHLL $0, V18.B8, V4.H8
+	ADD  R2, R5, R5
+	VLD1 (R5), [V18.B8]
+	VUSHLL $0, V18.B8, V5.H8
+	ADD  R2, R5, R5
+	VLD1 (R5), [V18.B8]
+	VUSHLL $0, V18.B8, V6.H8
+	ADD  R2, R5, R5
+	VLD1 (R5), [V18.B8]
+	VUSHLL $0, V18.B8, V7.H8
+	FILTER246VEC
+	VEOR V19.B16, V19.B16, V19.B16
+	MOVD $255, R8
+	VDUP R8, V29.H8
+	SUB  R4, R6, R5
+	ADD  R2, R5, R5 // p2 行 / p2 row
+	VSMAX V19.H8, V1.H8, V1.H8
+	VSMIN V29.H8, V1.H8, V1.H8
+	VXTN  V1.H8, V18.B8
+	VST1  [V18.B8], (R5)
+	ADD   R2, R5, R5
+	VSMAX V19.H8, V2.H8, V2.H8
+	VSMIN V29.H8, V2.H8, V2.H8
+	VXTN  V2.H8, V18.B8
+	VST1  [V18.B8], (R5)
+	ADD   R2, R5, R5
+	VSMAX V19.H8, V3.H8, V3.H8
+	VSMIN V29.H8, V3.H8, V3.H8
+	VXTN  V3.H8, V18.B8
+	VST1  [V18.B8], (R5)
+	ADD   R2, R5, R5
+	VSMAX V19.H8, V4.H8, V4.H8
+	VSMIN V29.H8, V4.H8, V4.H8
+	VXTN  V4.H8, V18.B8
+	VST1  [V18.B8], (R5)
+	ADD   R2, R5, R5
+	VSMAX V19.H8, V5.H8, V5.H8
+	VSMIN V29.H8, V5.H8, V5.H8
+	VXTN  V5.H8, V18.B8
+	VST1  [V18.B8], (R5)
+	ADD   R2, R5, R5
+	VSMAX V19.H8, V6.H8, V6.H8
+	VSMIN V29.H8, V6.H8, V6.H8
+	VXTN  V6.H8, V18.B8
+	VST1  [V18.B8], (R5)
+	ADD  $8, R6, R6
+	SUB  $1, R7, R7
+	CBNZ R7, rowGroup
+	RET
+
+// 垂直边的一批八行：装入 V0..V7，转置到 V0..V7 的采样列向量。
+// 宏参数为批首行 q0 地址所在的寄存器 R6；行步长 R2。
+#define COL_LOADBATCH \
+	SUB $4, R6, R5 \
+	VLD1 (R5), [V0.B8] \
+	ADD  R2, R5, R5 \
+	VLD1 (R5), [V1.B8] \
+	ADD  R2, R5, R5 \
+	VLD1 (R5), [V2.B8] \
+	ADD  R2, R5, R5 \
+	VLD1 (R5), [V3.B8] \
+	ADD  R2, R5, R5 \
+	VLD1 (R5), [V4.B8] \
+	ADD  R2, R5, R5 \
+	VLD1 (R5), [V5.B8] \
+	ADD  R2, R5, R5 \
+	VLD1 (R5), [V6.B8] \
+	ADD  R2, R5, R5 \
+	VLD1 (R5), [V7.B8] \
+	VZIP1 V1.D2, V0.D2, V11.D2 \
+	VZIP1 V3.D2, V2.D2, V12.D2 \
+	VZIP1 V5.D2, V4.D2, V13.D2 \
+	VZIP1 V7.D2, V6.D2, V14.D2 \
+	MOVD $·filterIdxNEON<>(SB), R8 \
+	VLD1 (R8), [V15.B16] \
+	MOVD $0, R8 \
+	VDUP R8, V16.B16 \
+	VADD V16.B16, V15.B16, V16.B16 \
+	VTBL V16.B16, [V11.B16, V12.B16, V13.B16, V14.B16], V18.B16 \
+	VUSHLL $0, V18.B8, V0.H8 \
+	ADD  $1, R8, R8 \
+	VDUP R8, V16.B16 \
+	VADD V16.B16, V15.B16, V16.B16 \
+	VTBL V16.B16, [V11.B16, V12.B16, V13.B16, V14.B16], V18.B16 \
+	VUSHLL $0, V18.B8, V1.H8 \
+	ADD  $1, R8, R8 \
+	VDUP R8, V16.B16 \
+	VADD V16.B16, V15.B16, V16.B16 \
+	VTBL V16.B16, [V11.B16, V12.B16, V13.B16, V14.B16], V18.B16 \
+	VUSHLL $0, V18.B8, V2.H8 \
+	ADD  $1, R8, R8 \
+	VDUP R8, V16.B16 \
+	VADD V16.B16, V15.B16, V16.B16 \
+	VTBL V16.B16, [V11.B16, V12.B16, V13.B16, V14.B16], V18.B16 \
+	VUSHLL $0, V18.B8, V3.H8 \
+	ADD  $1, R8, R8 \
+	VDUP R8, V16.B16 \
+	VADD V16.B16, V15.B16, V16.B16 \
+	VTBL V16.B16, [V11.B16, V12.B16, V13.B16, V14.B16], V18.B16 \
+	VUSHLL $0, V18.B8, V4.H8 \
+	ADD  $1, R8, R8 \
+	VDUP R8, V16.B16 \
+	VADD V16.B16, V15.B16, V16.B16 \
+	VTBL V16.B16, [V11.B16, V12.B16, V13.B16, V14.B16], V18.B16 \
+	VUSHLL $0, V18.B8, V5.H8 \
+	ADD  $1, R8, R8 \
+	VDUP R8, V16.B16 \
+	VADD V16.B16, V15.B16, V16.B16 \
+	VTBL V16.B16, [V11.B16, V12.B16, V13.B16, V14.B16], V18.B16 \
+	VUSHLL $0, V18.B8, V6.H8 \
+	ADD  $1, R8, R8 \
+	VDUP R8, V16.B16 \
+	VADD V16.B16, V15.B16, V16.B16 \
+	VTBL V16.B16, [V11.B16, V12.B16, V13.B16, V14.B16], V18.B16 \
+	VUSHLL $0, V18.B8, V7.H8
+
+// 把 V0..V7 饱和窄化并转置写回八行（批首 R6，行步长 R2）。
+#define COL_STOREBATCH \
+	MOVD $·filterIdxNEON<>(SB), R8 \
+	VLD1 (R8), [V15.B16] \
+	VEOR V19.B16, V19.B16, V19.B16 \
+	MOVD $255, R8 \
+	VDUP R8, V29.H8 \
+	VSMAX V19.H8, V0.H8, V0.H8 \
+	VSMIN V29.H8, V0.H8, V0.H8 \
+	VXTN  V0.H8, V0.B8 \
+	VSMAX V19.H8, V1.H8, V1.H8 \
+	VSMIN V29.H8, V1.H8, V1.H8 \
+	VXTN  V1.H8, V1.B8 \
+	VSMAX V19.H8, V2.H8, V2.H8 \
+	VSMIN V29.H8, V2.H8, V2.H8 \
+	VXTN  V2.H8, V2.B8 \
+	VSMAX V19.H8, V3.H8, V3.H8 \
+	VSMIN V29.H8, V3.H8, V3.H8 \
+	VXTN  V3.H8, V3.B8 \
+	VSMAX V19.H8, V4.H8, V4.H8 \
+	VSMIN V29.H8, V4.H8, V4.H8 \
+	VXTN  V4.H8, V4.B8 \
+	VSMAX V19.H8, V5.H8, V5.H8 \
+	VSMIN V29.H8, V5.H8, V5.H8 \
+	VXTN  V5.H8, V5.B8 \
+	VSMAX V19.H8, V6.H8, V6.H8 \
+	VSMIN V29.H8, V6.H8, V6.H8 \
+	VXTN  V6.H8, V6.B8 \
+	VSMAX V19.H8, V7.H8, V7.H8 \
+	VSMIN V29.H8, V7.H8, V7.H8 \
+	VXTN  V7.H8, V7.B8 \
+	VZIP1 V1.D2, V0.D2, V11.D2 \
+	VZIP1 V3.D2, V2.D2, V12.D2 \
+	VZIP1 V5.D2, V4.D2, V13.D2 \
+	VZIP1 V7.D2, V6.D2, V14.D2 \
+	SUB  $4, R6, R5 \
+	MOVD $0, R8 \
+	VDUP R8, V16.B16 \
+	VADD V16.B16, V15.B16, V16.B16 \
+	VTBL V16.B16, [V11.B16, V12.B16, V13.B16, V14.B16], V18.B16 \
+	VST1 [V18.B8], (R5) \
+	ADD  R2, R5, R5 \
+	ADD  $1, R8, R8 \
+	VDUP R8, V16.B16 \
+	VADD V16.B16, V15.B16, V16.B16 \
+	VTBL V16.B16, [V11.B16, V12.B16, V13.B16, V14.B16], V18.B16 \
+	VST1 [V18.B8], (R5) \
+	ADD  R2, R5, R5 \
+	ADD  $1, R8, R8 \
+	VDUP R8, V16.B16 \
+	VADD V16.B16, V15.B16, V16.B16 \
+	VTBL V16.B16, [V11.B16, V12.B16, V13.B16, V14.B16], V18.B16 \
+	VST1 [V18.B8], (R5) \
+	ADD  R2, R5, R5 \
+	ADD  $1, R8, R8 \
+	VDUP R8, V16.B16 \
+	VADD V16.B16, V15.B16, V16.B16 \
+	VTBL V16.B16, [V11.B16, V12.B16, V13.B16, V14.B16], V18.B16 \
+	VST1 [V18.B8], (R5) \
+	ADD  R2, R5, R5 \
+	ADD  $1, R8, R8 \
+	VDUP R8, V16.B16 \
+	VADD V16.B16, V15.B16, V16.B16 \
+	VTBL V16.B16, [V11.B16, V12.B16, V13.B16, V14.B16], V18.B16 \
+	VST1 [V18.B8], (R5) \
+	ADD  R2, R5, R5 \
+	ADD  $1, R8, R8 \
+	VDUP R8, V16.B16 \
+	VADD V16.B16, V15.B16, V16.B16 \
+	VTBL V16.B16, [V11.B16, V12.B16, V13.B16, V14.B16], V18.B16 \
+	VST1 [V18.B8], (R5) \
+	ADD  R2, R5, R5 \
+	ADD  $1, R8, R8 \
+	VDUP R8, V16.B16 \
+	VADD V16.B16, V15.B16, V16.B16 \
+	VTBL V16.B16, [V11.B16, V12.B16, V13.B16, V14.B16], V18.B16 \
+	VST1 [V18.B8], (R5) \
+	ADD  R2, R5, R5 \
+	ADD  $1, R8, R8 \
+	VDUP R8, V16.B16 \
+	VADD V16.B16, V15.B16, V16.B16 \
+	VTBL V16.B16, [V11.B16, V12.B16, V13.B16, V14.B16], V18.B16 \
+	VST1 [V18.B8], (R5)
+
+// func filter246ColAsmNEON(base *byte, n, stride, level1, ilevel1, hlevel, fourOrSix int)
+TEXT ·filter246ColAsmNEON(SB), NOSPLIT, $0-56
+	MOVD base+0(FP), R0
+	MOVD n+8(FP), R1
+	MOVD stride+16(FP), R2
+	MOVD fourOrSix+48(FP), R3
+	FILTER246SETUP
+	ADD  R2, R2, R4
+	ADD  R4, R4, R4
+	ADD  R4, R4, R4 // R4 = 8*stride
+	LSR  $3, R1, R7
+	MOVD R0, R6
+colGroup:
+	COL_LOADBATCH
+	FILTER246VEC
+	COL_STOREBATCH
+	ADD  R4, R6, R6
+	SUB  $1, R7, R7
+	CBNZ R7, colGroup
+	RET
+
+// 转置用的基础索引向量：[0,8,16,24,32,40,48,56, 0x80 x 8]。
+// Base index vector for the transpose.
+DATA ·filterIdxNEON<>+0(SB)/8, $0x3830282018100800
+DATA ·filterIdxNEON<>+8(SB)/8, $0x8080808080808080
+GLOBL ·filterIdxNEON<>(SB), RODATA|NOPTR, $16

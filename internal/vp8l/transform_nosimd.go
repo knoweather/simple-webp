@@ -17,10 +17,15 @@ func addGreenSlice(pix []uint32) {
 	}
 }
 
-// inverseColorSlice 在没有 simd 实验的构建里走标量颜色逆变换。
+// inverseColorSlice 在没有 simd 实验的构建里优先走架构内核，没有内核的
+// 平台退回标量颜色逆变换。
 //
-// inverseColorSlice runs the scalar inverse colour transform in builds
-// without the simd experiment.
+// inverseColorSlice prefers the architecture kernel in builds without the simd
+// experiment and falls back to the scalar inverse colour transform where no
+// kernel exists.
 func inverseColorSlice(pix []uint32, width, height, bits int, data []uint32) {
+	if inverseColorSIMD(pix, width, height, bits, data) {
+		return
+	}
 	inverseColor(pix, width, height, bits, data)
 }

@@ -407,15 +407,18 @@ YUV→RGBA 转换。在本系列的机器上，这两段约占 400×300 一帧�
 - wasm：SIMD128，直接写 WebAssembly 栈式指令配 v128 局部变量
   （`yuvrgb_wasm.s`、`chroma_wasm.s`）；没有运行时探测，由宿主决定是否支持
 - arm64：NEON 是 ARMv8-A 基线，无需运行期探测。色度上采样（`chroma_arm64.s`）、
-  YUV→RGBA（`yuvrgb_arm64.s`）、VP8 的 4x4 正/逆变换、SAD/SSE/残差与 16x16 SAD
-  （`internal/vp8/{block,fdct,idct}_arm64.s`）、十六系数量化
-  （`internal/vp8/quant_arm64.s`）、VP8L 预测代价/残差内核
-  （`internal/vp8l/predictor_arm64.s`）以及 VP8L 哈希桶预取
-  （`internal/vp8l/prefetch_arm64.s`）都有 NEON 实现
+  YUV→RGBA（`yuvrgb_arm64.s`）、VP8 的 4x4 正/逆变换、SAD/SSE/残差、16x16 SAD
+  与环路滤波（`internal/vp8/{block,fdct,idct,filter}_arm64.s`）、十六系数量化
+  （`internal/vp8/quant_arm64.s`）、VP8L 解码变换（减绿逆变换、颜色逆变换、
+  ARGB→NRGBA 重排以及不依赖左邻的预测器行；
+  `internal/vp8l/{addgreen,argb_nrgba,color,predictor_row}_arm64.s`）、编码端
+  VP8L 预测代价/残差内核（`internal/vp8l/predictor_arm64.s`）以及 VP8L 哈希桶
+  预取（`internal/vp8l/prefetch_arm64.s`）都有 NEON 实现
 - riscv64：RVV 1.0，用 `riscv_hwprobe` 探测 V 扩展，没有 V 扩展时回退到标量循环。
   行内核（`yuvrgb_riscv64.s`、`chroma_riscv64.s`）、VP8 的 4x4 正/逆变换、SAD/SSE/
-  残差、16x16 SAD 与量化（`internal/vp8/{block,fdct,idct,quant}_riscv64.s`）以及
-  VP8L 预测代价/残差内核（`internal/vp8l/predictor_riscv64.s`）都有 RVV 版本
+  残差、16x16 SAD、量化与环路滤波（`internal/vp8/{block,fdct,idct,quant,filter}_riscv64.s`）、
+  VP8L 解码变换（`internal/vp8l/{addgreen,argb_nrgba,color,predictor_row}_riscv64.s`）
+  以及编码端 VP8L 预测代价/残差内核（`internal/vp8l/predictor_riscv64.s`）都有 RVV 版本
 - `GOEXPERIMENT=simd` 构建走 `simd/archsimd` 内核（`internal/vp8l/transform_simd.go`）：
   VP8L 解码的减绿逆变换与颜色逆变换按运行期 CPU 特性在 512/256 位之间派发；默认构建
   走 `transform_nosimd.go`，减绿逆变换在 amd64 上仍由 `addgreen_amd64.s` 的 AVX2 内核

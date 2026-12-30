@@ -1,0 +1,291 @@
+//go:build riscv64 && !purego
+
+#include "textflag.h"
+
+// 普通环路滤波 filter246 的 RVV 内核：每次 8 条独立的边（e16/m2，vl=8），
+// 数学与 NEON/AVX2 内核相同；三种模式的修正量用互斥掩码遮成 0 后直接加到
+// 像素通道，最后钳到 [0,255] 再窄化成字节写回。水平边按行用 VLE8V 装载；
+// 垂直边用 VLSE8V 沿行跨步收集同一列采样，VSSE8V 跨步写回，不需要转置。
+//
+// RVV kernel of the normal loop filter filter246: eight independent edges per
+// batch (e16/m2, vl=8), same arithmetic as the NEON/AVX2 kernels; the deltas of
+// the three modes are masked to zero and added straight into the pixel lanes,
+// then clamped to [0,255] and narrowed to bytes for the store. Horizontal
+// edges load rows with VLE8V; vertical edges gather one sample column across
+// rows with VLSE8V and write it back with VSSE8V, no transpose.
+//
+// 向量组（M2，偶对齐）：V0=p3, V2=p2, V4=p1, V6=p0, V8=q0, V10=q1, V12=q2,
+// V14=q3；V16=mA, V18=mB, V20=mC；V22/T0、V24/T1、V26/T2、V28/T3；V30 是
+// 8 位装载/窄化暂存。阈值与常量放在标量寄存器 X14..X30。
+// Vector groups (M2, even aligned): V0=p3, V2=p2, V4=p1, V6=p0, V8=q0,
+// V10=q1, V12=q2, V14=q3; V16=mA, V18=mB, V20=mC; V22/T0, V24/T1, V26/T2,
+// V28/T3; V30 is the 8-bit load/narrow scratch. Thresholds and constants live
+// in scalar registers X14..X30.
+
+#define FILTER246RVV(SIX, MASK) \
+	VSUBVV V8, V6, V22 \
+	VRSUBVX X0, V22, V24 \
+	VMAXVV V22, V24, V22 \
+	VSLLVI $1, V22, V22 \
+	VSUBVV V10, V4, V24 \
+	VRSUBVX X0, V24, V26 \
+	VMAXVV V24, V26, V24 \
+	VSRLVI $1, V24, V24 \
+	VADDVV V24, V22, V22 \
+	VSUBVX X14, V22, V24 \
+	VSRAVI $15, V24, V16 \
+	VSUBVV V2, V0, V22 \
+	VRSUBVX X0, V22, V24 \
+	VMAXVV V22, V24, V22 \
+	VSUBVV V4, V2, V24 \
+	VRSUBVX X0, V24, V26 \
+	VMAXVV V24, V26, V24 \
+	VMAXVV V24, V22, V22 \
+	VSUBVV V6, V4, V24 \
+	VRSUBVX X0, V24, V26 \
+	VMAXVV V24, V26, V24 \
+	VMAXVV V24, V22, V22 \
+	VRSUBVX X16, V24, V26 \
+	VSRAVI $15, V26, V26 \
+	VSUBVV V8, V10, V24 \
+	VRSUBVX X0, V24, V28 \
+	VMAXVV V24, V28, V24 \
+	VMAXVV V24, V22, V22 \
+	VRSUBVX X16, V24, V24 \
+	VSRAVI $15, V24, V24 \
+	VORVV  V26, V24, V24 \
+	VSUBVV V10, V12, V28 \
+	VRSUBVX X0, V28, V26 \
+	VMAXVV V28, V26, V28 \
+	VMAXVV V28, V22, V22 \
+	VSUBVV V12, V14, V28 \
+	VRSUBVX X0, V28, V26 \
+	VMAXVV V28, V26, V28 \
+	VMAXVV V28, V22, V22 \
+	VSUBVX X15, V22, V28 \
+	VSRAVI $15, V28, V28 \
+	VANDVV V16, V28, V28 \
+	VANDVV V28, V24, V18 \
+	VXORVV V18, V28, V20 \
+	VXORVV V16, V16, V16 \
+	VORVV  V18, V16, V16 \
+	BEQ X13, X0, SIX \
+	VXORVV V24, V24, V24 \
+	VORVV  V20, V24, V24 \
+	VXORVV V20, V20, V20 \
+	VXORVV V18, V18, V18 \
+	VORVV  V24, V18, V18 \
+	BEQ X0, X0, MASK \
+SIX: \
+	VXORVV V18, V18, V18 \
+MASK: \
+	VSUBVV V6, V8, V22 \
+	VSUBVV V10, V4, V24 \
+	VMAXVX X21, V24, V24 \
+	VMINVX X20, V24, V24 \
+	VADDVV V22, V22, V26 \
+	VADDVV V22, V26, V26 \
+	VADDVV V24, V26, V28 \
+	VADDVX X24, V28, V22 \
+	VSRAVI $3, V22, V22 \
+	VMAXVX X22, V22, V22 \
+	VMINVX X23, V22, V22 \
+	VADDVX X25, V28, V24 \
+	VSRAVI $3, V24, V24 \
+	VMAXVX X22, V24, V24 \
+	VMINVX X23, V24, V24 \
+	VANDVV V16, V24, V24 \
+	VADDVV V24, V6, V6 \
+	VANDVV V16, V22, V22 \
+	VSUBVV V22, V8, V8 \
+	VMAXVX X21, V28, V28 \
+	VMINVX X20, V28, V28 \
+	VADDVX X24, V26, V22 \
+	VSRAVI $3, V22, V22 \
+	VMAXVX X22, V22, V22 \
+	VMINVX X23, V22, V22 \
+	VADDVX X25, V26, V24 \
+	VSRAVI $3, V24, V24 \
+	VMAXVX X22, V24, V24 \
+	VMINVX X23, V24, V24 \
+	VADDVX X26, V22, V26 \
+	VSRAVI $1, V26, V26 \
+	VANDVV V18, V24, V24 \
+	VADDVV V24, V6, V6 \
+	VANDVV V18, V22, V22 \
+	VSUBVV V22, V8, V8 \
+	VANDVV V18, V26, V26 \
+	VADDVV V26, V4, V4 \
+	VSUBVV V26, V10, V10 \
+	VMULVX X19, V28, V22 \
+	VADDVV V22, V22, V26 \
+	VADDVV V22, V26, V28 \
+	VADDVX X28, V22, V22 \
+	VADDVX X28, V26, V26 \
+	VADDVX X28, V28, V28 \
+	VSRAVI $7, V22, V22 \
+	VSRAVI $7, V26, V26 \
+	VSRAVI $7, V28, V28 \
+	VANDVV V20, V22, V22 \
+	VADDVV V22, V2, V2 \
+	VSUBVV V22, V12, V12 \
+	VANDVV V20, V26, V26 \
+	VADDVV V26, V4, V4 \
+	VSUBVV V26, V10, V10 \
+	VANDVV V20, V28, V28 \
+	VADDVV V28, V6, V6 \
+	VSUBVV V28, V8, V8
+
+#define FILTER246SETUPRVV \
+	VSETIVLI $8, E16, M2, TA, MA, X0 \
+	MOV level1+24(FP), X14 \
+	MOV ilevel1+32(FP), X15 \
+	MOV hlevel+40(FP), X16 \
+	MOV $127, X20 \
+	MOV $-128, X21 \
+	MOV $-16, X22 \
+	MOV $15, X23 \
+	MOV $4, X24 \
+	MOV $3, X25 \
+	MOV $1, X26 \
+	MOV $9, X19 \
+	MOV $63, X28 \
+	MOV $2, X29 \
+	MOV $255, X30
+
+// 把钳到 [0,255] 的 16 位向量按低字节写回一行/一列：先 VSE16V 存到栈上
+// 16 字节缓冲，再以步长 2 用 VLSE8V 取出八个低字节进 V30。
+// Spill the clamped 16-bit vector to a 16-byte stack buffer with VSE16V, then
+// gather the eight low bytes into V30 with a stride-2 VLSE8V.
+#define NARROWBYTES(VSRC) \
+	VMAXVX X0, VSRC, VSRC \
+	VMINVX X30, VSRC, VSRC \
+	VSE16V VSRC, (X11) \
+	VLSE8V (X11), X29, V30
+
+// func filter246RowAsmRVV(base *byte, n, stride, level1, ilevel1, hlevel, fourOrSix int)
+TEXT ·filter246RowAsmRVV(SB), NOSPLIT, $32-56
+	MOV  base+0(FP), X10
+	MOV  n+8(FP), X11
+	MOV  stride+16(FP), X12
+	MOV  fourOrSix+48(FP), X13
+	FILTER246SETUPRVV
+	ADD  X12, X12, X17
+	ADD  X17, X17, X17          // X17 = 4*stride
+	SRLI $3, X11, X18
+	ADD  $16, SP, X11
+	BEQZ X18, rowDone
+rowGroup:
+	MOV  X10, X31
+	SUB  X17, X31, X31          // p3 行地址 / p3 row address
+	VLE8V (X31), V30
+	VZEXTVF2 V30, V0
+	ADD  X12, X31, X31
+	VLE8V (X31), V30
+	VZEXTVF2 V30, V2
+	ADD  X12, X31, X31
+	VLE8V (X31), V30
+	VZEXTVF2 V30, V4
+	ADD  X12, X31, X31
+	VLE8V (X31), V30
+	VZEXTVF2 V30, V6
+	ADD  X12, X31, X31
+	VLE8V (X31), V30
+	VZEXTVF2 V30, V8
+	ADD  X12, X31, X31
+	VLE8V (X31), V30
+	VZEXTVF2 V30, V10
+	ADD  X12, X31, X31
+	VLE8V (X31), V30
+	VZEXTVF2 V30, V12
+	ADD  X12, X31, X31
+	VLE8V (X31), V30
+	VZEXTVF2 V30, V14
+	FILTER246RVV(rowSixMask, rowMaskDone)
+	SUB  X17, X10, X31
+	ADD  X12, X31, X31          // p2 行地址 / p2 row address
+	NARROWBYTES(V2)
+	VSE8V V30, (X31)
+	ADD  X12, X31, X31
+	NARROWBYTES(V4)
+	VSE8V V30, (X31)
+	ADD  X12, X31, X31
+	NARROWBYTES(V6)
+	VSE8V V30, (X31)
+	ADD  X12, X31, X31
+	NARROWBYTES(V8)
+	VSE8V V30, (X31)
+	ADD  X12, X31, X31
+	NARROWBYTES(V10)
+	VSE8V V30, (X31)
+	ADD  X12, X31, X31
+	NARROWBYTES(V12)
+	VSE8V V30, (X31)
+	ADD  $8, X10, X10
+	ADDI $-1, X18, X18
+	BNEZ X18, rowGroup
+rowDone:
+	RET
+
+// func filter246ColAsmRVV(base *byte, n, stride, level1, ilevel1, hlevel, fourOrSix int)
+TEXT ·filter246ColAsmRVV(SB), NOSPLIT, $32-56
+	MOV  base+0(FP), X10
+	MOV  n+8(FP), X11
+	MOV  stride+16(FP), X12
+	MOV  fourOrSix+48(FP), X13
+	FILTER246SETUPRVV
+	ADD  X12, X12, X17
+	ADD  X17, X17, X17
+	ADD  X17, X17, X17          // X17 = 8*stride
+	SRLI $3, X11, X18
+	ADD  $16, SP, X11
+	BEQZ X18, colDone
+colGroup:
+	ADDI $-4, X10, X31
+	VLSE8V (X31), X12, V30
+	VZEXTVF2 V30, V0
+	ADDI $1, X31, X31
+	VLSE8V (X31), X12, V30
+	VZEXTVF2 V30, V2
+	ADDI $1, X31, X31
+	VLSE8V (X31), X12, V30
+	VZEXTVF2 V30, V4
+	ADDI $1, X31, X31
+	VLSE8V (X31), X12, V30
+	VZEXTVF2 V30, V6
+	ADDI $1, X31, X31
+	VLSE8V (X31), X12, V30
+	VZEXTVF2 V30, V8
+	ADDI $1, X31, X31
+	VLSE8V (X31), X12, V30
+	VZEXTVF2 V30, V10
+	ADDI $1, X31, X31
+	VLSE8V (X31), X12, V30
+	VZEXTVF2 V30, V12
+	ADDI $1, X31, X31
+	VLSE8V (X31), X12, V30
+	VZEXTVF2 V30, V14
+	FILTER246RVV(colSixMask, colMaskDone)
+	ADDI $-3, X10, X31
+	NARROWBYTES(V2)
+	VSSE8V V30, X12, (X31)
+	ADDI $1, X31, X31
+	NARROWBYTES(V4)
+	VSSE8V V30, X12, (X31)
+	ADDI $1, X31, X31
+	NARROWBYTES(V6)
+	VSSE8V V30, X12, (X31)
+	ADDI $1, X31, X31
+	NARROWBYTES(V8)
+	VSSE8V V30, X12, (X31)
+	ADDI $1, X31, X31
+	NARROWBYTES(V10)
+	VSSE8V V30, X12, (X31)
+	ADDI $1, X31, X31
+	NARROWBYTES(V12)
+	VSSE8V V30, X12, (X31)
+	ADD  X17, X10, X10
+	ADDI $-1, X18, X18
+	BNEZ X18, colGroup
+colDone:
+	RET

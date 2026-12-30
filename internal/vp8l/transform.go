@@ -233,6 +233,26 @@ func predict(mode int, left, top, topLeft, topRight uint32) uint32 {
 	return 0
 }
 
+// predictorRowTailScalar 用标量规则处理一行里不足 4 像素的尾部以及最右列的
+// 回绕规则，供各架构的预测器行内核复用。
+//
+// predictorRowTailScalar finishes the tail under four pixels of a row and the
+// rightmost-column wrap-around rule with scalar code, shared by the
+// architecture predictor row kernels.
+func predictorRowTailScalar(mode int, row, prev []uint32, x0, x1 int) {
+	width := len(row)
+	for x := x0; x < x1; x++ {
+		var topRight uint32
+		if x == width-1 {
+			topRight = row[0]
+		} else {
+			topRight = prev[x+1]
+		}
+		pred := predict(mode, row[x-1], prev[x], prev[x-1], topRight)
+		row[x] = addPixels(row[x], pred)
+	}
+}
+
 // inversePredictor 重建预测器变换的像素。
 //
 // 左上像素按不透明纯黑预测；第一整行用左边像素预测，其余各行的第一列用
@@ -277,6 +297,10 @@ func inversePredictor(pix []uint32, width, height, bits int, pred []uint32) {
 			}
 			switch mode {
 			case 0:
+				if predictorRowSIMD(0, row, prev, x, xEnd) {
+					x = xEnd
+					continue
+				}
 				for ; x < xEnd; x++ {
 					row[x] = addPixels(row[x], opaqueBlack)
 				}
@@ -287,10 +311,18 @@ func inversePredictor(pix []uint32, width, height, bits int, pred []uint32) {
 					row[x] = left
 				}
 			case 2:
+				if predictorRowSIMD(2, row, prev, x, xEnd) {
+					x = xEnd
+					continue
+				}
 				for ; x < xEnd; x++ {
 					row[x] = addPixels(row[x], prev[x])
 				}
 			case 3:
+				if predictorRowSIMD(3, row, prev, x, xEnd) {
+					x = xEnd
+					continue
+				}
 				// 需要右上像素：最右列的特殊取值单独处理。
 				// Uses the top-right pixel: the rightmost column is special.
 				end := xEnd
@@ -306,6 +338,10 @@ func inversePredictor(pix []uint32, width, height, bits int, pred []uint32) {
 					x++
 				}
 			case 4:
+				if predictorRowSIMD(4, row, prev, x, xEnd) {
+					x = xEnd
+					continue
+				}
 				for ; x < xEnd; x++ {
 					row[x] = addPixels(row[x], prev[x-1])
 				}
@@ -338,10 +374,18 @@ func inversePredictor(pix []uint32, width, height, bits int, pred []uint32) {
 					row[x] = left
 				}
 			case 8:
+				if predictorRowSIMD(8, row, prev, x, xEnd) {
+					x = xEnd
+					continue
+				}
 				for ; x < xEnd; x++ {
 					row[x] = addPixels(row[x], average2(prev[x-1], prev[x]))
 				}
 			case 9:
+				if predictorRowSIMD(9, row, prev, x, xEnd) {
+					x = xEnd
+					continue
+				}
 				end := xEnd
 				last := end == width
 				if last {
@@ -415,6 +459,27 @@ func predictMode11RowScalar(row, prev []uint32, xStart, xEnd int) {
 // colorDelta is ColorTransformDelta: a signed multiply with a five bit shift.
 func colorDelta(t, c int8) int32 {
 	return int32(t) * int32(c) >> 5
+}
+
+// inverseColorTail 用标量规则处理一个块内剩余的像素，与 inverseColor 的
+// 循环体逐字一致。
+//
+// inverseColorTail handles the leftover pixels of one block with the scalar
+// rule, word for word identical to the loop body of inverseColor.
+func inverseColorTail(row []uint32, x0, x1 int, c uint32) {
+	greenToRed := int8(c)
+	greenToBlue := int8(c >> 8)
+	redToBlue := int8(c >> 16)
+	for x := x0; x < x1; x++ {
+		p := row[x]
+		green := int8(p >> 8)
+		red := int32(p>>16) & 0xff
+		blue := int32(p) & 0xff
+		red += colorDelta(greenToRed, green)
+		blue += colorDelta(greenToBlue, green)
+		blue += colorDelta(redToBlue, int8(red&0xff))
+		row[x] = p&0xff00ff00 | uint32(red&0xff)<<16 | uint32(blue&0xff)
+	}
 }
 
 // inverseColor 由绿色通道重建红、蓝两个通道（颜色变换的逆）。

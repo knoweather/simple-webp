@@ -448,17 +448,23 @@ tree as the reference implementation and as the fallback.
   decides whether SIMD128 exists
 - arm64: NEON is part of the ARMv8-A baseline, so no runtime probe is needed.
   NEON kernels cover chroma upsampling (`chroma_arm64.s`), YUV to RGBA
-  (`yuvrgb_arm64.s`), the VP8 4x4 transforms, SAD/SSE/residual and 16x16 SAD
-  (`internal/vp8/{block,fdct,idct}_arm64.s`), sixteen-coefficient
-  quantisation (`internal/vp8/quant_arm64.s`), the VP8L predictor
-  cost/residual kernels (`internal/vp8l/predictor_arm64.s`) and the VP8L
-  bucket prefetch (`internal/vp8l/prefetch_arm64.s`)
+  (`yuvrgb_arm64.s`), the VP8 4x4 transforms, SAD/SSE/residual, 16x16 SAD and
+  the loop filter (`internal/vp8/{block,fdct,idct,filter}_arm64.s`),
+  sixteen-coefficient quantisation (`internal/vp8/quant_arm64.s`), the VP8L
+  decode transforms (inverse subtract-green, inverse colour transform,
+  ARGB to NRGBA reorder and the predictor rows that do not depend on the left
+  pixel; `internal/vp8l/{addgreen,argb_nrgba,color,predictor_row}_arm64.s`),
+  the encoder-side VP8L predictor cost/residual kernels
+  (`internal/vp8l/predictor_arm64.s`) and the VP8L bucket prefetch
+  (`internal/vp8l/prefetch_arm64.s`)
 - riscv64: RVV 1.0 behind a `riscv_hwprobe` check for the V extension, falling
   back to scalar code when it is absent. RVV kernels cover the row kernels
   (`yuvrgb_riscv64.s`, `chroma_riscv64.s`), the VP8 4x4 transforms,
-  SAD/SSE/residual, 16x16 SAD and quantisation
-  (`internal/vp8/{block,fdct,idct,quant}_riscv64.s`) and the VP8L predictor
-  cost/residual kernels (`internal/vp8l/predictor_riscv64.s`)
+  SAD/SSE/residual, 16x16 SAD, quantisation and the loop filter
+  (`internal/vp8/{block,fdct,idct,quant,filter}_riscv64.s`), the VP8L decode
+  transforms (`internal/vp8l/{addgreen,argb_nrgba,color,predictor_row}_riscv64.s`)
+  and the encoder-side VP8L predictor cost/residual kernels
+  (`internal/vp8l/predictor_riscv64.s`)
 - `GOEXPERIMENT=simd` builds use the `simd/archsimd` kernels in
   `internal/vp8l/transform_simd.go`: the VP8L inverse subtract-green and inverse
   colour transforms dispatch between 512 and 256 bit vectors at run time.

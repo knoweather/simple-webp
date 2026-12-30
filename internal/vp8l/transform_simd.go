@@ -91,27 +91,6 @@ func inverseColorSlice(pix []uint32, width, height, bits int, data []uint32) {
 	inverseColor(pix, width, height, bits, data)
 }
 
-// inverseColorTail 用标量规则处理一个块内剩余的像素，与 inverseColor 的
-// 循环体逐字一致。
-//
-// inverseColorTail handles the leftover pixels of one block with the scalar
-// rule, word for word identical to the loop body of inverseColor.
-func inverseColorTail(row []uint32, x0, x1 int, c uint32) {
-	greenToRed := int8(c)
-	greenToBlue := int8(c >> 8)
-	redToBlue := int8(c >> 16)
-	for x := x0; x < x1; x++ {
-		p := row[x]
-		green := int8(p >> 8)
-		red := int32(p>>16) & 0xff
-		blue := int32(p) & 0xff
-		red += colorDelta(greenToRed, green)
-		blue += colorDelta(greenToBlue, green)
-		blue += colorDelta(redToBlue, int8(red&0xff))
-		row[x] = p&0xff00ff00 | uint32(red&0xff)<<16 | uint32(blue&0xff)
-	}
-}
-
 // inverseColorSIMD256 每次处理一个块内 8 个像素（256 位）。
 //
 // inverseColorSIMD256 processes eight pixels per iteration inside one block
