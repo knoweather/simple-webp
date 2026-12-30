@@ -3,6 +3,7 @@
 - 日期：2026-12-30
 - 对象：`asm` 分支的 Go WebP 编解码实现，对照 Pillow 12.2.0 内置的 libwebp 1.6.0
 - 基准代码：x86 数据采集于 `asm` @ `2185b34` 的 runner（`runner_linux_asm` / `runner_windows_asm.exe`）；当前 `asm` HEAD 的 x86 编解码路径与采集时一致
+- ARM64 手机对照：2026-12-31 在 `asm` @ `8463b26` 上刷新（见第 6 节）
 - 样本：4 张 5568×5568 RGB 夜间卫星图（`advis` / `aerowaves` / `nightvis` / `thunderstorm`）与 `aerowaves` 裁出的 1281×721 小图
 - 口径：`P/G = Pillow 均值 ÷ Go 均值`，>1 表示 Go 更快；所有对照同机、同一物理核、Go 与 Pillow 交替 3 轮取均值
 - 正确性回归与跨架构 QEMU 结果见 [`docs/test-report.md`](test-report.md)
@@ -182,17 +183,17 @@
 
 ## 6. ARM64 手机对照（libwebp C API，非 Pillow）
 
-数据来自 [`docs/arm-asm-vs-libwebp.md`](arm-asm-vs-libwebp.md)，基线 `asm` @ `2c20702`，设备 Xiaomi 2608BPX34C（小米玄戒O3，Android 17，无 root Termux，`taskset -c 4`，CPU4 实测约 2.544 GHz），样本为 2048×2048 合成 radar 与仓库小图夹具，对照 libwebp 1.6.0 C API。
+数据来自 [`docs/arm-asm-vs-libwebp.md`](arm-asm-vs-libwebp.md)，基线 `asm` @ `8463b26`（含 `8a28f98` 的 ARM64 NEON 解码内核），2026-12-31 重测；设备 Xiaomi 2608BPX34C（小米玄戒O3，Android 17，无 root Termux，`taskset -c 4`，CPU4 实测约 2.294 GHz），样本为 2048×2048 合成 radar 与仓库小图夹具，对照 libwebp 1.6.0 C API。
 
 | 项目 | 结果（Go 对 libwebp） |
 |---|---|
-| 有损编码 q75 | Go 快 1.18–1.96×；Go 输出小 15.9–20.8%；PSNR 低 0.02–2.17 dB |
-| 有损编码 q90（texture） | 基本持平（libwebp/Go 0.96×）；Go 输出小 6.8%，PSNR 低 0.02 dB |
-| 无损编码 Method 1 | libwebp `method=0` 时 Go 快 1.33×、体积小 55%；`method=2` 时 Go 体积大 3.3%，但 libwebp 耗时约 4.4× |
-| 解码 | libwebp 更快，Go 慢 1.2–3.2×（2048² 有损 0.405×、无损 0.768×） |
+| 有损编码 q75 | Go 快 1.17–1.91×；Go 输出小 15.9–20.8%；PSNR 低 0.02–2.17 dB |
+| 有损编码 q90（texture） | 基本持平（libwebp/Go 1.01×）；Go 输出小 6.8%，PSNR 低 0.02 dB |
+| 无损编码 Method 1 | libwebp `method=0` 时 Go 快 1.38×、体积小 55%；`method=2` 时 Go 体积大 3.3%，但 libwebp 耗时约 4.2× |
+| 解码 | libwebp 更快，Go 慢 1.1–2.7×（2048² 有损 0.433×、无损 0.857×） |
 | 每次调用分配（TotalAlloc） | 有损编码 37–49 MB、无损编码 267 MB、有损解码 32 MB、无损解码 67 MB |
 
-该报告早于 `8a28f98` 补齐的 NEON 解码内核，不包含这些内核在手机上的性能收益。
+该报告已刷新到 `8463b26`，包含 `8a28f98` 的 NEON 解码内核在手机上的实测结果；与上一版相比解码差距缩小，但 libwebp 仍更快。
 
 ## 7. 分析与说明
 
@@ -206,8 +207,8 @@
 ## 8. 局限
 
 - 3950X 未能重连，数据为 v3 采集；其绝对值和 P/G 含高负载噪声。7840HS 的 Suite B/C 也是 v3 数据。
-- 本次报告未重测性能；x86 数据测于 `asm` @ `2185b34` 的 runner（与 `2c20702` 的 x86 代码相同），当前 HEAD 的 x86 编解码路径与采集时一致（`8a28f98` 只改动 arm64/riscv64 解码内核、共享代码的文件拆分与测试）。
-- `8a28f98` 新增的 arm64 NEON / riscv64 RVV 解码内核没有实机性能数据，只有 QEMU 正确性验证；riscv64 没有实机基准。
+- 本报告 x86 部分未重测性能；x86 数据测于 `asm` @ `2185b34` 的 runner（与 `2c20702` 的 x86 代码相同），当前 HEAD 的 x86 编解码路径与采集时一致（`8a28f98` 只改动 arm64/riscv64 解码内核、共享代码的文件拆分与测试）。
+- `8a28f98` 新增的 arm64 NEON 解码内核已有手机实测（第 6 节）；riscv64 RVV 解码内核仍只有 QEMU 正确性验证，没有实机基准。
 - ARM 手机报告对照 libwebp C API，样本为 2048² 合成图，不能与 x86 的 Pillow 表直接比较。
 - 计时只包含编码/解码本身，样本读取与 Pillow 的 `frombytes/convert('RGB')` 在计时外；`dec` 包含容器解析与 RGBA 重排。
 - 无损编码只在 Method 1 上与 Pillow `method=0` 对比，未测 Method 2 / 其他 method 档位。
@@ -222,4 +223,4 @@
 
 ## 10. 结论
 
-`asm` 分支在单核上已全面反超 Pillow / libwebp：有损编码 q75 1.05–1.17、q90 1.40–1.56、无损编码 1.14–1.52、有损解码 1.10–1.31、无损解码 1.22–1.34（Linux 主机）；相对优化前，有损编码与解码提速 1.3–1.9×，q90 从不可用变为可用。多线程单进程下无损编码的 P/G 进一步提升到 2.01–2.15；8 进程并行吞吐在有损上与 Pillow 持平、无损上快 6–48%。代价是 q75 体积 +4.6%（四图）、PSNR −0.08 dB，以及 1281×721 小图无损编码慢于 Pillow（但体积小 81.7%）。
+`asm` 分支在 x86 主机单核上已全面反超 Pillow / libwebp：有损编码 q75 1.05–1.17、q90 1.40–1.56、无损编码 1.14–1.52、有损解码 1.10–1.31、无损解码 1.22–1.34（Linux 主机）；相对优化前，有损编码与解码提速 1.3–1.9×，q90 从不可用变为可用。多线程单进程下无损编码的 P/G 进一步提升到 2.01–2.15；8 进程并行吞吐在有损上与 Pillow 持平、无损上快 6–48%。代价是 q75 体积 +4.6%（四图）、PSNR −0.08 dB，以及 1281×721 小图无损编码慢于 Pillow（但体积小 81.7%）。ARM64 手机单核对照见第 6 节：编码 Go 更快或基本持平，解码 libwebp 仍更快。
