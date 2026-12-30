@@ -1,0 +1,13 @@
+{
+  "name": "simple-webp-wasm-difftest",
+  "private": true,
+  "type": "module",
+  "description": "Differential test between this repo's Go WASM codec and Node WebP libraries",
+  "scripts": {
+    "test": "node diff.mjs"
+  },
+  "devDependencies": {
+    "@jsquash/webp": "^1.5.0",
+    "sharp": "^0.34.0"
+  }
+}

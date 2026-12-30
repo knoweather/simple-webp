@@ -1,15 +1,13 @@
 # Build the WASM decoder for the browser (Windows).
 # Usage:  pwsh wasm/build.ps1
+# Uses the go on PATH; set GO_BIN to a full path to pick a specific toolchain.
 $ErrorActionPreference = "Stop"
 
 $go = $env:GO_BIN
-if (-not $go) {
-    # managed toolchain used by this project
-    $go = "C:\Users\64517\go\go1.27.1\bin\go.exe"
-}
-if (-not (Test-Path $go)) { $go = "go" }
+if (-not $go) { $go = "go" }
 
 $goroot = & $go env GOROOT
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 $env:GOOS = "js"
 $env:GOARCH = "wasm"
 

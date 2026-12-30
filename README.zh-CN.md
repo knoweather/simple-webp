@@ -64,7 +64,7 @@ chunk 化、原始字节保留、可字节级回写。
 | image 接口 | ✅ | `ToImage()`、`*Webp` 实现 `image.Image`、`image.RegisterFormat("webp", ...)`；有损图可输出 `PixelFormatYCbCr`；`DecodeWebp` 直接从 `io.Reader` 解码，`DecodeInto` 可复用调用方缓冲 |
 | 元数据编辑 | ✅ | 追加 `ICCP`/`EXIF`/`XMP ` 后回写，**不重编码像素**，未改动时字节级还原；新 chunk 按类型落到规范位置 |
 | 容器编辑 | ✅ | `NewWebp` + `SetImage` 从零构造，`AddFrame`/`RemoveFrame` 编辑动画，`DeleteRawChunk` 删已消费 chunk，`InvalidateCache` 清解码缓存 |
-| VP8L 无损编码 | ✅ | 色彩索引 / subtract-green / predictor / **颜色变换** / **颜色缓存** / **meta-Huffman 分组** / LZ77 / Huffman（≤15 位），多种写法取最短 |
+| VP8L 无损编码 | ✅ | 色彩索引 / subtract-green / predictor / **颜色变换** / **颜色缓存**（cache_bits 按估算挑选） / **meta-Huffman 分组** / LZ77（含**二维邻域距离码**） / **package-merge 限长 Huffman**，预测器开/关取较短者 |
 | VP8 有损编码 | ✅ | 仅帧内：率失真模式决策、16x16 或 4×4 亮度模式、8×8 色度模式、**环路滤波**、**目标体积码率控制**、**逐段量化**（`LossyOptions.Segment`）；支持有损 + alpha（`VP8X`+`ALPH`） |
 | 动画编码 | ✅ | `EncodeAnimation` 写 `VP8X`+`ANIM`+`ANMF`，帧可有损或无损，透明帧自带 `ALPH` |
 
@@ -256,7 +256,7 @@ out, err := w.MarshalBytes()
 ```go
 err := simple_webp.Encode(out, img, &simple_webp.EncodeOptions{
     Lossless: true,
-    Method:   2, // 0 仅字面量 / 1 +色彩索引+LZ77 / 2 +predictor
+    Method:   2, // 0 无变换 / 1 +颜色缓存+邻域距离码+预测器赛跑 / 2 +颜色变换+按比特成本选 LZ77 匹配
 })
 ```
 
@@ -361,39 +361,36 @@ fixture 全部由 libwebp（Pillow）生成，逐像素对照：
 
 - **VP8 / VP8L 解码的 YUV / ARGB 平面与参考实现逐字节一致**（含 loop filter、动画合成）
 - **最终 RGBA 输出与 libwebp 逐像素一致**（含 fancy upsampling 与 BT.601 定点转换）
-- 编码产物用本库解码 + 严格容器校验验证；本系列开发环境里没有 libwebp 工具，因此
-  没有重新做 libwebp 交叉验证，这里不做该断言。
+- 编码产物（有损 / 无损 / 分段 / alpha / q90 高质等）既用本库解码和严格容器校验，
+  也与 libwebp（Pillow 12.2.0）互相解码校验：Go 与 Pillow 解码出的 RGBA 逐字节一致。
 
 ---
 
 ## Benchmark
 
-Windows / amd64，`go test -run XXX -bench . -benchtime 200ms`，本系列容器与编码改动后
-重新测量：
+端到端对照：同机、同一物理核、Go 与 Pillow 12.2.0 / libwebp 1.6.0 交替 3 轮取均值，样本为
+4 张 5568×5568 夜间卫星图（除特别注明外为 4 图均值）；`P/G = Pillow 均值 ÷ Go 均值`，>1 表示 Go 更快。
 
-| 场景 | simple-webp | 参考实现 (x/image) |
-|---|---|---|
-| 容器解析（320×240，37 KB） | **17.3 µs**（2.2 GB/s） | — |
-| VP8L 无损解码（320×240） | 2.15 ms（35.7 MP/s） | 1.61 ms（47.6 MP/s） |
-| VP8 有损解码（400×300） | **0.88 ms**（136 MP/s） | 0.67 ms（179 MP/s） |
-| VP8L 无损编码（320×240） | 35.6 ms（2.16 MP/s） | 不支持 |
+| 单核 P/G | Ryzen 9 5950X<br>（Zen3 / AVX2） | Xeon E5-2682 v4<br>（Broadwell / AVX2） | Xeon Gold 6230<br>（AVX-512） | Ryzen 9 3950X<br>（Zen2，高负载） | Ryzen 7 7840HS<br>（Zen4 / Windows） |
+|---|---|---|---|---|---|
+| 有损编码 q75 | 1.13 | 1.10 | 1.11 | 1.05 | 2.81 |
+| 有损编码 q50（aerowaves） | 1.03 | 1.06 | 1.02 | 0.93 | 2.69 |
+| 有损编码 q90（aerowaves） | 1.53 | 1.53 | 1.50 | 1.40 | 4.55 |
+| 无损编码 Method 1 | 1.34 | 1.50 | 1.39 | 1.14 | 1.76 |
+| 有损解码 | 1.28 | 1.23 | 1.12 | 1.31 | 1.91 |
+| 无损解码 | 1.26 | 1.35 | 1.23 | 1.32 | 1.69 |
 
-> 以上数字来自本机一次运行并做了取整；早先与 libwebp 的对比测于另一台机器，本环境
-> 没有 `cwebp`/`dwebp`，因此不再复述那组数字。
+典型绝对耗时（Ryzen 9 5950X，单核）：有损 q75 四图 1252.6 ms 对 Pillow 1417.0 ms；q90 aerowaves
+3992.5 ms / 6,738,958 B 对 6120.4 ms / 6,871,180 B；无损编码 3660.3 ms 对 4897.0 ms；
+有损解码 291.2 ms 对 373.5 ms；无损解码 445.9 ms 对 562.2 ms。
 
-41 帧、451×451 动画上的按帧访问（`FrameAt(40)`，`-benchtime=200ms -count=3`，
-Windows/amd64）：
-
-| 路径 | 每次耗时 |
-|---|---|
-| 整画布、`Blend=false`（直接解码） | **2.5 ms** |
-| 整画布、`Blend=true`（顺序合成） | 129 ms |
-
-同一动画上 `FrameIndex` 约 2 µs、一次分配。
-
-无损解码仍慢于参考实现（Huffman 逐位解码，尚未加查表快路径）。无损编码现在会试写
-颜色变换、颜色缓存与 meta-Huffman 几种写法再取最短，因此比过去慢、输出更小；与
-`cwebp` 的体积比这次没有重新测量。
+- q75 输出体积比 libwebp 大 1.8–8.4%（单图；四图合计 +4.6%），aerowaves q75 的 PSNR 为
+  33.40 dB 对 33.33 dB；q90 输出体积比 libwebp 小 1.9%。
+- q80–q100 首分区超过帧标签 19 位上限时按模式位软惩罚重试，仍超限退回全 DC 模式，不再返回
+  「frame too large」错误；q90 现已可用。无损编码码流未改变。
+- Windows 上 Pillow 的有损基线比 Linux 构建慢，因此 7840HS 的 P/G 偏高；跨机只比较同机 P/G。
+  3950X 那组数据是在有背景负载时测的，数字含噪声。更早的小图 `go test -bench` 与动画
+  `FrameAt` 测量都保留在 `docs/optimization-log.md`。
 
 ---
 
@@ -409,9 +406,21 @@ YUV→RGBA 转换。在本系列的机器上，这两段约占 400×300 一帧�
   二进制仍可在任意 x86-64 机器上运行（`yuvrgb_amd64.s`、`chroma_amd64.s`）
 - wasm：SIMD128，直接写 WebAssembly 栈式指令配 v128 局部变量
   （`yuvrgb_wasm.s`、`chroma_wasm.s`）；没有运行时探测，由宿主决定是否支持
-- arm64：色度的 NEON 内核（`chroma_arm64.s`）；YUV 内核仍走标量，因为 Go 的
-  arm64 汇编器没有 VMOVL/VMLAL/VQMOVN/VMIN/VMAX
-- 其它平台以及任何 `-tags purego` 构建继续使用标量循环
+- arm64：NEON 是 ARMv8-A 基线，无需运行期探测。色度上采样（`chroma_arm64.s`）、
+  YUV→RGBA（`yuvrgb_arm64.s`）、VP8 的 4x4 正/逆变换、SAD/SSE/残差与 16x16 SAD
+  （`internal/vp8/{block,fdct,idct}_arm64.s`）、十六系数量化
+  （`internal/vp8/quant_arm64.s`）、VP8L 预测代价/残差内核
+  （`internal/vp8l/predictor_arm64.s`）以及 VP8L 哈希桶预取
+  （`internal/vp8l/prefetch_arm64.s`）都有 NEON 实现
+- riscv64：RVV 1.0，用 `riscv_hwprobe` 探测 V 扩展，没有 V 扩展时回退到标量循环。
+  行内核（`yuvrgb_riscv64.s`、`chroma_riscv64.s`）、VP8 的 4x4 正/逆变换、SAD/SSE/
+  残差、16x16 SAD 与量化（`internal/vp8/{block,fdct,idct,quant}_riscv64.s`）以及
+  VP8L 预测代价/残差内核（`internal/vp8l/predictor_riscv64.s`）都有 RVV 版本
+- `GOEXPERIMENT=simd` 构建走 `simd/archsimd` 内核（`internal/vp8l/transform_simd.go`）：
+  VP8L 解码的减绿逆变换与颜色逆变换按运行期 CPU 特性在 512/256 位之间派发；默认构建
+  走 `transform_nosimd.go`，减绿逆变换在 amd64 上仍由 `addgreen_amd64.s` 的 AVX2 内核
+  完成，颜色逆变换走标量
+- 其它平台以及任何 `-tags purego` 构建继续使用标量循环（或标量参考实现）
 
 | 内核（1920 像素一行） | 标量 | AVX2 (amd64) | SIMD128 (wasm) |
 |---|---|---|---|
@@ -419,8 +428,25 @@ YUV→RGBA 转换。在本系列的机器上，这两段约占 400×300 一帧�
 | `yuvRowToNRGBA` | 8.9 µs | 0.68 µs（13×） | 1.53 µs（14×） |
 
 端到端：`photo_real.webp`（400×300）在 amd64 上从 1.11 ms 降到 0.88 ms
-（1.26×）；同一文件在 Node 22 下从 6.75 ms 降到 2.38 ms（2.8×）。无损解码与
-编码不受影响。
+（1.26×）；同一文件在 Node 22 下从 6.75 ms 降到 2.38 ms（2.8×）。同一套
+CPUID 派发也覆盖编码端的热点内核：VP8 的 4x4 正/逆变换、4x4 SAD、误差平方和
+与残差（`fdct_amd64.s`、`idct_amd64.s`、`block_amd64.s`），以及 VP8L 编码器
+的 16x16 内部块预测代价搜索与残差填充（`internal/vp8l/predictor_amd64.s`、
+`predictor_avx512_amd64.s`），以及有损编码的十六系数量化内核
+（`internal/vp8/quant_amd64.s`，一次量化并返回非零位图）；LZ77 里对哈希桶头
+做了软件预取并把像素标签打包进哈希链节点。VP8L 预测内核
+还有 AVX-512 档（探测 `AVX512F + AVX512BW + AVX512DQ`，一行 16 像素正好一个 64 字节
+ZMM），优先于 AVX2 选用；4x4 内核块宽只有 16 字节，维持 AVX2。编码入口的
+NRGBA→YCbCr 4:2:0 转换也有 AVX2 版本（`ycbcr_amd64.s`，每次两行 8 像素，结果与
+`rgbToYCbCrLimited` 定点公式逐字节一致），其余平台回退标量。有损编码还有三个 AVX2
+内核：环路滤波的普通滤波（`internal/vp8/filter_amd64.s`，2/4/6 像素边带按水平、
+垂直两个走向各一个内核）、残差+正变换+量化的融合内核
+（`internal/vp8/fused_amd64.s`，搜索里一个 4x4 块一次调用完成，其它平台回退三步路径）
+与色度模式预筛用的 8x8 绝对差之和（`internal/vp8/enc_sad8_amd64.s`）。VP8L 解码侧
+也有三个：减绿逆变换（`internal/vp8l/addgreen_amd64.s`）、ARGB→NRGBA 重排
+（`internal/vp8l/argb_nrgba_amd64.s`）与预测器模式 11（Select）的整段重建
+（`internal/vp8l/predict_mode11_amd64.s`）。每个内核都保留
+标量参考实现并逐位比对，有损内核另有整段码流逐字节一致的测试。
 
 输出没有变化：解码基准文件仍逐像素比对，`TestYUVRowMatchesScalar` /
 `TestChromaRowMatchesScalar` 用行宽 1..257 与色度宽度 1..48 把每个内核与它的
@@ -441,15 +467,22 @@ YUV→RGBA 转换。在本系列的机器上，这两段约占 400×300 一帧�
 - 有损编码跑两遍：第一遍收集 token 统计，第二遍用据此调整的概率表编码，耗时约为
   单遍的 1.8 倍。模式搜索只在第一遍做，第二遍直接沿用第一遍选好的模式。打开
   `Segment` 后编码器要竞赛三个方案（不分段、常规步长、双倍步长），耗时再乘约三倍。
-- 率失真搜索是编码变慢的主因：每个宏块的每个 4×4 块都要把十种模式各跑一遍
-  变换与量化。
-- 无损编码现在会试写最多四种写法（颜色变换开/关、颜色缓存、meta-Huffman 分块）并
-  取最短，因此比原来的单遍编码慢数倍；现有测试只断言解码像素，不断言字节数。
+- 率失真搜索是编码变慢的主因：每个宏块要评估 16×16 与 4×4 亮度候选及色度候选，
+  每个候选都要走一遍预测、正变换、量化与重建再按代价打分；候选会先按 SAD 预筛与
+  剪枝，但搜索仍是最大开销。
+- 无损编码会试写多种写法并取最短：Method 1 起把预测器开/关各编一遍（预测器在残差
+  重复率高的图上收益明显，在另一些图上却会破坏 LZ77 依赖的精确重复）；Method 2 再
+  让颜色变换参与赛跑、尝试 meta-Huffman，并按比特成本重选 LZ77 匹配，耗时是
+  Method 1 的数倍。现有测试只断言解码像素，不断言字节数。各写法在 goroutine 里
+  并行编码，单个写法内部的预测器模式搜索与颜色缓存候选估算也会分到多核上，
+  所以一次 `Encode` 会用到多个核（每个阶段最多 8 个 worker）。
 - meta-Huffman 用两组 16×16 块，按符号直方图做两簇聚类。区域符号分布不同时有效；
   但在 Method 2 的预测器之后通常还是单组更短，这种情况下码流与以前一致。
 - `ALPH` 的 `preprocessing=1`（level reduction）按原值输出，未做参考实现的抖动还原；
   cwebp 默认不产生该模式。编码端写 `preprocessing=0`，且不量化 alpha。
-- 无损解码的 Huffman 是逐位解码，大图比参考实现慢。
+- 无损解码的 Huffman 默认走查表路径（8 位根表 + 7 位二级表），位窗口不足、表项非法
+  或码流截断时回退逐位解码 `decodeSlow`，两条路径的符号、错误与消耗比特数一致
+  （`m18_huffman_table_test.go`）。
 - `DeleteRawChunk` 只返回删掉了几个 chunk，不说明为什么没删：返回 0 表示该类型
   根本不存在，或者删除会让文件变成非法流而未被接受（函数签名返回 int，无法返回 error）。
 - **WebP 不含 VP9**：WebP 的两种编码是 VP8（有损，`VP8` chunk）与 VP8L（无损，`VP8L` chunk）。
@@ -474,16 +507,21 @@ YUV→RGBA 转换。在本系列的机器上，这两段约占 400×300 一帧�
 | # | 项目 | 现状 | 计划 |
 |---|---|---|---|
 | 1 | **token 概率更新的成本模型** | `adaptTokenProb` 用统一的 12 bit 收益阈值，没查 `tokenUpdateProb`。表里约 40% 的条目更新概率是 255，RFC 6386 §13.5 规定这类条目「从不更新」；给它们写更新标志实际要 ~16 bit，而模型按 ~9 bit 算，可能反而把码流写大 | 按条目实际信号成本定价，对齐 libwebp 的 `enc/frame_enc.c` |
-| 2 | **首分区长度溢出** | 帧头里的首分区长度是 19 位字段，既不掩码也不检查范围，超大画布下会静默损坏码流 | 放不下时返回错误，对齐 libwebp 的 `VP8_ENC_ERROR_PARTITION0_OVERFLOW` |
-| 3 | **`LossyOptions.Sharpness`** | `internal/vp8` 已按 RFC 正确写入 3 位 `sharpness_level`，但 `LossyOptions` 没有这个字段，外部根本传不进来 | 给 `LossyOptions` 补上该字段（注释方向也要改：和 `cwebp -sharpness` 一样，0 最锐） |
-| 4 | **动图编码忽略 `AlphaFilter`** | 静态有损路径按 `LossyOptions.AlphaFilter` 选滤波，动图路径却硬编码成 `ALPHFilterNone` | 动图路径也读 `LossyOpt.AlphaFilter` |
-| 5 | **动图 `Duration` 溢出** | 24 bit 字段静默截断（`1<<24` 写成 0，负数回绕） | 编码前校验范围并返回错误 |
-| 6 | **VP8L 颜色索引的 alpha** | 规范要求索引图所有 alpha 置 255，编码端写成 0；解码不受影响（逆变换整体替换像素） | 按规范写 255 |
-| 7 | **VP8L 重复变换** | 规范要求每种变换只能用一次，解码端没有去重，libwebp 判为损坏 | 解码时拒绝重复的变换类型 |
-| 8 | **VP8L 二维邻域距离码** | 解码端实现了完整的 120 项邻域映射，编码端却一律写线性距离码：1 像素距离要 ~10 bit，邻域码只要 1 bit。这是无损体积差距最大的单一来源 | 编码端补上 `DistanceToPlaneCode` 与查找表，对齐 libwebp 的 `src/enc/vp8l_enc.c` |
+| ~~2~~ | ~~**首分区长度溢出**~~ | **已完成。** 首分区超过 19 位上限（`1<<19-1`）时编码器按递增的模式位惩罚重试，仍放不下走全 DC 兜底，只有连全 DC 都容不下才返回 `ErrTooLarge`；见 `docs/optimization-log.md` 阶段 13 | — |
+| ~~3~~ | ~~**`LossyOptions.Sharpness`**~~ | **已完成。** 字段已暴露，含义与 `cwebp -sharpness` 一致（0 最锐、7 最钝），校验 0..7，静态与动图有损编码共用 | — |
+| ~~4~~ | ~~**动图编码忽略 `AlphaFilter`**~~ | **已完成。** 动图有损帧使用 `LossyOpt` 的全部字段：alpha 滤波/压缩、滤波等级、simple filter、sharpness、分段与目标体积 | — |
+| ~~5~~ | ~~**动图 `Duration` 溢出**~~ | **已完成。** `EncodeAnimationBytes` 写 `ANMF` 前拒绝 0..`1<<24-1` 之外的时长，边界值可往返 | — |
+| ~~6~~ | ~~**VP8L 颜色索引的 alpha**~~ | **已完成。** 打包的索引图按规范写 alpha 255，与 libwebp 一致 | — |
+| ~~7~~ | ~~**VP8L 重复变换**~~ | **已完成。** 解码端把重复的变换类型判为损坏码流 | — |
+| ~~8~~ | ~~**VP8L 二维邻域距离码**~~ | **已完成。** 编码端把距离映射到 120 项邻域码（由解码端查找表反推），1 像素距离只花 1 bit 邻域码而不是 ~10 bit 线性码；LZ77 成本模型也按邻域码计价 | — |
 | 9 | **更多码组与更好的聚类** | meta 前缀码目前只分两组，libwebp 会聚成更多组，也更擅长「照片 + 文字」这类混合内容 | 聚成更多组 |
 | 10 | **动图帧间差分** | 每帧都是全量编码：没有帧矩形裁剪，也没有帧间差分 | 加差分与最小化，对齐 libwebp 的 `WebPAnimEncoder` |
 | 11 | **多 token 分区** | 目前只有一个残差分区，影响解码并行度而不影响体积 | 写出多个分区 |
+| ~~12~~ | ~~**arm64 NEON 内核**~~ | **已完成。** 解码行内核（YUV→RGBA、色度上采样）、VP8 的 4x4 正/逆变换、SAD/SSE/残差、16x16 SAD、十六系数量化、VP8L 预测代价/残差内核与哈希桶预取都有 NEON 版（`*_arm64.s`，无运行期探测） | — |
+| ~~13~~ | ~~**riscv64 RVV 内核**~~ | **已完成。** 解码行内核（YUV→RGBA、色度上采样）、VP8 的 4x4 正/逆变换、SAD/SSE/残差、16x16 SAD、量化与 VP8L 预测代价/残差内核都有 RVV 1.0 版（`*_riscv64.s`，`riscv_hwprobe` 探测 V 扩展，无扩展回退标量） | — |
+
+目前仍只有 amd64 版的内核：有损编码的环路滤波、融合内核、8x8 SAD，根包的
+`ycbcr_amd64.s`，以及 VP8L 的减绿逆变换、ARGB→NRGBA 重排与预测器模式 11。
 
 另有几项 libwebp 私有能力不在 WebP 码流里，规范并没有要求：`-near_lossless` 源端
 预滤波、`-alpha_q` 有损 alpha、`-sns` 空间噪声整形、`-pass` 多遍优化、
@@ -527,6 +565,7 @@ img, err := w.ToImageWith(simple_webp.DecodeOptions{MaxPixels: 4096 * 4096})
 
 ```bash
 go test ./...                 # 单元测试 + fixture 逐像素对照
+go test -tags purego ./...    # 只跑标量路径（模拟无 SIMD 的机器）
 go test -run XXX -bench .     # benchmark
 go test -fuzz FuzzParseWebp   # fuzz（目标：不 panic、不 OOM）
 ```
@@ -543,6 +582,10 @@ go test -fuzz FuzzParseWebp   # fuzz（目标：不 panic、不 OOM）
 - [RFC 6386 - VP8 Data Format and Decoding Guide](https://www.rfc-editor.org/rfc/rfc6386)
 - 常量表（系数概率、预测模式概率、反量化表）来自 RFC 6386 / WebP 规范；
   实现与 libwebp 的行为对齐（fancy upsampling、BT.601 定点系数、边界像素约定）。
+- [`docs/optimization-log.md`](docs/optimization-log.md)：编解码优化记录（阶段 0–13 的
+  机制、取舍与实测数据，含当前性能数字）
+- [`docs/lossy-optimization-guide.md`](docs/lossy-optimization-guide.md)：有损编码优化
+  指南（有损编码维护说明）
 
 ---
 

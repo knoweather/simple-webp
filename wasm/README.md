@@ -17,7 +17,8 @@ pwsh wasm/build.ps1
 ```
 
 This produces `wasm/example/main.wasm` and copies the Go runtime glue
-(`wasm_exec.js`) next to it.
+(`wasm_exec.js`) next to it. Both scripts use the `go` found on `PATH`; set
+`GO_BIN` to a full `go` path to pick a specific toolchain.
 
 To serve the demo locally (a server is required — `file://` blocks WASM
 fetching):
@@ -64,6 +65,11 @@ const index = webpFrameIndex(bytes);
 const info = webpInfo(bytes);
 // { width, height, hasAlpha, hasAnimation, hasICC, hasEXIF, hasXMP, frameCount }
 //   (no pixel decode). frameCount is 0 for still images.
+
+// RGBA (straight alpha, w*h*4 bytes) -> WebP bytes, mainly for differential
+// testing against libwebp:
+const lossless = webpEncodeLossless(rgba, w, h);          // Uint8Array | { error }
+const lossy = webpEncodeLossy(rgba, w, h, 80);            // Uint8Array | { error }
 ```
 
 `bytes` must be a `Uint8Array` or an `ArrayBuffer`. Any other JavaScript value
@@ -84,9 +90,27 @@ without touching pixels — handy for deciding whether to call `webpDecodeFrames
 
 | File | Purpose |
 |---|---|
-| `wasm/api.go` | framework-independent decode logic (`Decode`, `DecodeFrames`, `DecodeFrame`, `FrameIndex`, `Info`) — unit tested on the host |
+| `wasm/api.go` | framework-independent decode/encode logic (`Decode`, `DecodeFrames`, `DecodeFrame`, `FrameIndex`, `Info`, `EncodeRGBA`) — unit tested on the host |
 | `wasm/wasm.go` | `//go:build js && wasm` `syscall/js` bindings + `Register()` |
 | `wasm/main/main.go` | `//go:build js && wasm` entry point (build target) |
 | `wasm/api_test.go` | host Go tests (no browser needed) |
 | `wasm/example/index.html` | browser demo |
 | `wasm/build.ps1` / `wasm/build.sh` | build helpers |
+| `wasm/difftest/` | Node.js differential test vs `sharp` (native libwebp) and optionally `@jsquash/webp` |
+
+## Differential test (Node.js)
+
+Compares this WASM module's decode/encode output against Node-side WebP
+libraries on all `testdata/*.webp` files plus a synthetic image:
+
+```bash
+./wasm/difftest/run.sh             # Linux / macOS / Git Bash
+pwsh wasm/difftest/run.ps1         # Windows
+./wasm/difftest/run.sh --with-jsquash   # also cross-check @jsquash/webp
+```
+
+`run.sh` / `run.ps1` build `wasm/example/main.wasm`, install the npm dev
+dependencies on first run, then execute `wasm/difftest/diff.mjs`. Any pixel
+mismatch or invalid WebP output makes the script exit non-zero. The only
+tolerated difference is hidden RGB under fully transparent (`A=0`) pixels when
+decoding libwebp lossless images, because libwebp's encoder zeroes those bytes.

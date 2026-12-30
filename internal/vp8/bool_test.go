@@ -169,7 +169,7 @@ func TestBoolDecoderMatchesLegacy(t *testing.T) {
 }
 
 // TestBoolDecoderMatchesLegacyRandomBytes 用任意随机字节流驱动两套解码器：
-// 只要旧实现的值窗口还落在它的 16 位范围内（未出现越界值），两者判决必须
+// 只要 legacy 解码器的值窗口还落在它的 16 位范围内（未出现越界值），两者判决必须
 // 一致；随机字节很快会越界，比较到此为止。
 //
 // TestBoolDecoderMatchesLegacyRandomBytes drives both decoders with arbitrary

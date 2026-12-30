@@ -1166,7 +1166,7 @@ func copyBlockToPlane(p *plane, x, y, size int, src []byte) {
 }
 
 // reuseSearchLevels 让第一遍跳过整个宏块重建：模式搜索已经算好赢家的系数与
-// 重建像素。变量形式供测试关闭复用，与旧路径逐字节对照。
+// 重建像素。变量形式供测试关闭复用，与逐块重建路径逐字节对照。
 //
 // reuseSearchLevels lets the first pass skip the whole macroblock rebuild: the
 // mode search already produced the winner's levels and reconstructed pixels.
@@ -1175,7 +1175,7 @@ var reuseSearchLevels = true
 
 // pass1StoreMaxMB 是启用第一遍结果缓存（第二遍直接复用系数）的最大宏块数：
 // 约 131072 个宏块（5568² 是 121104 个）以下才值得花每宏块 825 字节的内存，
-// 更大的画幅退回第二遍重建的旧路径。
+// 更大的画幅退回第二遍重建的路径。
 //
 // pass1StoreMaxMB is the macroblock-count ceiling for the pass-one result cache
 // (the second pass reuses the coefficients): only up to about 131072

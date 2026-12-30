@@ -30,12 +30,50 @@ jobs:
           go-version-file: go.mod
           check-latest: true
           cache: true
+      - name: gofmt
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          unformatted="$(gofmt -l .)"
+          if [ -n "$unformatted" ]; then
+            echo "gofmt needed on:"
+            echo "$unformatted"
+            exit 1
+          fi
       - name: Build
         run: go build ./...
       - name: Vet
         run: go vet ./...
       - name: Test
         run: go test -count=1 ./...
+      - name: Test (purego, scalar kernels only)
+        run: go test -tags purego -count=1 ./...
+      - name: Test (GOEXPERIMENT=simd)
+        if: runner.os == 'Linux'
+        run: GOEXPERIMENT=simd go test -count=1 ./...
+
+  cross:
+    name: cross-compile (linux/arm64, linux/riscv64)
+    runs-on: ubuntu-latest
+    env:
+      CGO_ENABLED: "0"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          check-latest: true
+          cache: true
+      - name: Build linux/arm64
+        run: |
+          GOOS=linux GOARCH=arm64 go build ./...
+          GOOS=linux GOARCH=arm64 go vet ./...
+          GOOS=linux GOARCH=arm64 go build -tags purego ./...
+      - name: Build linux/riscv64
+        run: |
+          GOOS=linux GOARCH=riscv64 go build ./...
+          GOOS=linux GOARCH=riscv64 go vet ./...
+          GOOS=linux GOARCH=riscv64 go build -tags purego ./...
 
   wasm:
     name: wasm target
@@ -48,4 +86,6 @@ jobs:
           check-latest: true
           cache: true
       - name: Build wasm
-        run: GOOS=js GOARCH=wasm go build ./wasm/...
+        run: |
+          GOOS=js GOARCH=wasm go build ./wasm/...
+          GOOS=js GOARCH=wasm go build -tags purego ./wasm/...

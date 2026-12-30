@@ -1,8 +1,18 @@
 *.exe
+*.test
+*.prof
+*.pprof
+*.out
 .idea/
 .workbuddy-ai/
 
-# local-only AI design draft (dev credential, not published)
+# local-only notes and drafts
 DESIGN.md
 fix/
 TODO.md
+x2.md
+
+# generated WASM build output and local npm install
+wasm/difftest/node_modules/
+wasm/example/main.wasm
+wasm/example/wasm_exec.js
