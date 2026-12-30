@@ -2,14 +2,22 @@
 
 package simple_webp
 
-// arm64 上 YUV→NRGBA 仍走标量路径：NEON 版需要 32 位通道的饱和收窄
-// （VQMOVN/VQXTN）和钳位（VMIN/VMAX），而 Go 的 arm64 汇编器没有这几条
-// 指令，只能用 WORD 硬写机器码，在没有 ARM 硬件验证的情况下不值得冒险。
+// arm64 的 NEON 内核。NEON 是 ARMv8-A 的基线，不需要运行时探测。
 //
-// YUV to NRGBA stays scalar on arm64: the NEON version needs 32-bit saturating
-// narrowing (VQMOVN/VQXTN) and clamping (VMIN/VMAX), which Go's arm64
-// assembler does not provide; the only alternative is hand-encoded WORD
-// instructions, not worth shipping without ARM hardware to verify on.
+// NEON kernels for arm64. NEON is part of the ARMv8-A baseline, so no runtime
+// probe is needed.
+
+// yuvRowToNRGBA 在 arm64 上走 NEON 内核，8 像素一组。
+//
+// yuvRowToNRGBA uses the NEON kernel on arm64, eight pixels per iteration.
 func yuvRowToNRGBA(dst, yRow, uRow, vRow []byte) {
-	yuvRowWithKernel(dst, yRow, uRow, vRow, nil)
+	yuvRowWithKernel(dst, yRow, uRow, vRow, yuvRowNEON)
 }
+
+// yuvRowNEON 是 8 像素一组的 NEON 内核，n 必须是 8 的倍数。
+//
+// yuvRowNEON is the NEON kernel, eight pixels per iteration; n must be a
+// multiple of eight.
+//
+//go:noescape
+func yuvRowNEON(dst, yRow, uRow, vRow *byte, n int)

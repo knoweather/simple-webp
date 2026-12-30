@@ -1,0 +1,162 @@
+//go:build arm64 && !purego
+
+#include "textflag.h"
+
+// 4x4 逆 DCT 加像素的 NEON 实现，与 addIDCT4PlaneScalar 逐位一致。
+//
+// NEON implementation of the 4x4 inverse DCT plus pixel add, bit-for-bit
+// identical to addIDCT4PlaneScalar.
+//
+// func addIDCT4PlaneAsmNEON(coeff *int16, pix *byte, stride int)
+TEXT ·addIDCT4PlaneAsmNEON(SB), NOSPLIT, $0-24
+	MOVD coeff+0(FP), R0
+	MOVD pix+8(FP), R1
+	MOVD stride+16(FP), R2
+
+	VLD1 (R0), [V0.B16]
+	ADD  $16, R0
+	VLD1 (R0), [V1.B16]
+
+	MOVD $85627, R6
+	VDUP R6, V30.S4 // C1
+	MOVD $35468, R6
+	VDUP R6, V31.S4 // C2
+	MOVD $4, R6
+	VDUP R6, V29.S4
+
+	// 四行系数（每行四个 int16）符号扩展成四个 int32 通道。
+	// Four coefficient rows (four int16 each) sign-extend to four int32 lanes.
+	VSSHLL  $0, V0.H4, V2.S4 // 行 0 / row 0
+	VSSHLL2 $0, V0.H8, V3.S4 // 行 1 / row 1
+	VSSHLL  $0, V1.H4, V4.S4 // 行 2 / row 2
+	VSSHLL2 $0, V1.H8, V5.S4 // 行 3 / row 3
+
+	// ---- 第一趟：a=r0+r2, b=r0-r2, c, dd ----
+	VADD V4.S4, V2.S4, V6.S4 // a
+	VSUB V4.S4, V2.S4, V7.S4 // b
+
+	VMUL  V31.S4, V3.S4, V8.S4
+	VSSHR $16, V8.S4, V8.S4
+	VMUL  V30.S4, V5.S4, V9.S4
+	VSSHR $16, V9.S4, V9.S4
+	VSUB  V9.S4, V8.S4, V8.S4 // c
+
+	VMUL  V30.S4, V3.S4, V10.S4
+	VSSHR $16, V10.S4, V10.S4
+	VMUL  V31.S4, V5.S4, V11.S4
+	VSSHR $16, V11.S4, V11.S4
+	VADD  V11.S4, V10.S4, V10.S4 // dd
+
+	VADD V10.S4, V6.S4, V12.S4 // v0
+	VADD V8.S4, V7.S4, V13.S4  // v1
+	VSUB V8.S4, V7.S4, V14.S4  // v2
+	VSUB V10.S4, V6.S4, V15.S4 // v3
+
+	// ---- 转置成行 / transpose: w_i = m[i][0..3] ----
+	VZIP1 V13.S4, V12.S4, V16.S4
+	VZIP2 V13.S4, V12.S4, V17.S4
+	VZIP1 V15.S4, V14.S4, V18.S4
+	VZIP2 V15.S4, V14.S4, V19.S4
+	VZIP1 V18.D2, V16.D2, V20.D2 // w0
+	VZIP2 V18.D2, V16.D2, V21.D2 // w1
+	VZIP1 V19.D2, V17.D2, V22.D2 // w2
+	VZIP2 V19.D2, V17.D2, V23.D2 // w3
+
+	// ---- 第二趟：dc = w0+4, A/B/C/D ----
+	VADD V29.S4, V20.S4, V24.S4 // dc
+	VADD V22.S4, V24.S4, V25.S4 // A
+	VSUB V22.S4, V24.S4, V26.S4 // B
+
+	VMUL  V31.S4, V21.S4, V27.S4
+	VSSHR $16, V27.S4, V27.S4
+	VMUL  V30.S4, V23.S4, V28.S4
+	VSSHR $16, V28.S4, V28.S4
+	VSUB  V28.S4, V27.S4, V27.S4 // C
+
+	VMUL  V30.S4, V21.S4, V28.S4
+	VSSHR $16, V28.S4, V28.S4
+	VMUL  V31.S4, V23.S4, V11.S4
+	VSSHR $16, V11.S4, V11.S4
+	VADD  V11.S4, V28.S4, V28.S4 // D
+
+	VADD  V28.S4, V25.S4, V12.S4
+	VSSHR $3, V12.S4, V12.S4 // R0
+	VADD  V27.S4, V26.S4, V13.S4
+	VSSHR $3, V13.S4, V13.S4 // R1
+	VSUB  V27.S4, V26.S4, V14.S4
+	VSSHR $3, V14.S4, V14.S4 // R2
+	VSUB  V28.S4, V25.S4, V15.S4
+	VSSHR $3, V15.S4, V15.S4 // R3
+
+	// ---- 转置回行：T_j = [R0[j], R1[j], R2[j], R3[j]] ----
+	VZIP1 V13.S4, V12.S4, V16.S4
+	VZIP2 V13.S4, V12.S4, V17.S4
+	VZIP1 V15.S4, V14.S4, V18.S4
+	VZIP2 V15.S4, V14.S4, V19.S4
+	VZIP1 V18.D2, V16.D2, V20.D2 // T0
+	VZIP2 V18.D2, V16.D2, V21.D2 // T1
+	VZIP1 V19.D2, V17.D2, V22.D2 // T2
+	VZIP2 V19.D2, V17.D2, V23.D2 // T3
+
+	VEOR V26.B16, V26.B16, V26.B16 // 零 / zero
+	MOVD $255, R7
+	VDUP R7, V27.S4
+
+	ADD  R2, R1, R3 // 行 1 / row 1
+	ADD  R2, R3, R4 // 行 2 / row 2
+	ADD  R2, R4, R5 // 行 3 / row 3
+
+	// 每行四个像素：加载、加预测、钳制、打包写回。
+	// Four pixels per row: load, add, clamp, pack and store.
+	MOVWU 0(R1), R6
+	VEOR  V0.B16, V0.B16, V0.B16
+	VMOV  R6, V0.S[0]
+	VUSHLL $0, V0.B8, V1.H8
+	VUSHLL $0, V1.H4, V0.S4
+	VADD  V0.S4, V20.S4, V20.S4
+	VSMAX V26.S4, V20.S4, V20.S4
+	VSMIN V27.S4, V20.S4, V20.S4
+	VXTN  V20.S4, V24.H4
+	VXTN  V24.H8, V25.B8
+	VMOV  V25.S[0], R6
+	MOVW  R6, 0(R1)
+
+	MOVWU 0(R3), R6
+	VEOR  V0.B16, V0.B16, V0.B16
+	VMOV  R6, V0.S[0]
+	VUSHLL $0, V0.B8, V1.H8
+	VUSHLL $0, V1.H4, V0.S4
+	VADD  V0.S4, V21.S4, V21.S4
+	VSMAX V26.S4, V21.S4, V21.S4
+	VSMIN V27.S4, V21.S4, V21.S4
+	VXTN  V21.S4, V24.H4
+	VXTN  V24.H8, V25.B8
+	VMOV  V25.S[0], R6
+	MOVW  R6, 0(R3)
+
+	MOVWU 0(R4), R6
+	VEOR  V0.B16, V0.B16, V0.B16
+	VMOV  R6, V0.S[0]
+	VUSHLL $0, V0.B8, V1.H8
+	VUSHLL $0, V1.H4, V0.S4
+	VADD  V0.S4, V22.S4, V22.S4
+	VSMAX V26.S4, V22.S4, V22.S4
+	VSMIN V27.S4, V22.S4, V22.S4
+	VXTN  V22.S4, V24.H4
+	VXTN  V24.H8, V25.B8
+	VMOV  V25.S[0], R6
+	MOVW  R6, 0(R4)
+
+	MOVWU 0(R5), R6
+	VEOR  V0.B16, V0.B16, V0.B16
+	VMOV  R6, V0.S[0]
+	VUSHLL $0, V0.B8, V1.H8
+	VUSHLL $0, V1.H4, V0.S4
+	VADD  V0.S4, V23.S4, V23.S4
+	VSMAX V26.S4, V23.S4, V23.S4
+	VSMIN V27.S4, V23.S4, V23.S4
+	VXTN  V23.S4, V24.H4
+	VXTN  V24.H8, V25.B8
+	VMOV  V25.S[0], R6
+	MOVW  R6, 0(R5)
+	RET
