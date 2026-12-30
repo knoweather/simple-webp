@@ -591,6 +591,9 @@ go test -fuzz FuzzParseWebp   # fuzz（目标：不 panic、不 OOM）
   指南（有损编码维护说明）
 - [`docs/test-report.md`](docs/test-report.md)：`asm` 分支测试报告（静态检查、本机三套
   构建、跨架构构建与 QEMU 实跑、解码内核覆盖矩阵）
+- [`docs/benchmark-report.md`](docs/benchmark-report.md)：基准测试报告（五台主机单核、
+  多线程单进程与 8 核并行吞吐和 Pillow 12.2.0 / libwebp 1.6.0 的对照，含 q50/q75/q90
+  有损、无损与解码，以及 ARM64 手机对比）
 
 ---
 

@@ -716,6 +716,10 @@ dependency.
 - [`docs/test-report.md`](docs/test-report.md): the `asm` branch test
   report (static checks, three host builds, cross-architecture builds and
   QEMU runs, decode coverage matrix)
+- [`docs/benchmark-report.md`](docs/benchmark-report.md): the benchmark
+  report against Pillow 12.2.0 / libwebp 1.6.0 (single-core, multi-thread
+  single-process and 8-core throughput; lossy q50/q75/q90, lossless and
+  decode on five hosts, plus the ARM64 phone comparison)
 
 ---
 
