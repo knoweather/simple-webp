@@ -216,3 +216,60 @@ func TestPredictorCostsStripeEarlyReturnRVV(t *testing.T) {
 	}
 	check("black block", pix, 0, 1)
 }
+
+// TestPredictorResidualRVVDirtyVectorState 先用代价内核在垃圾块上污染向量
+// 寄存器，再对七种预测模式填充残差，确保窄化后的字节不受 V12/V18 尾部旧值
+// 影响；同一缓冲区连续跑两轮不同数据以捕捉跨调用残留。
+//
+// TestPredictorResidualRVVDirtyVectorState dirties the vector registers with
+// the cost kernel over a garbage block, then fills residuals for all seven
+// prediction modes, ensuring the narrowed bytes are not affected by stale
+// tails in V12/V18; two rounds of different data on the same buffer catch
+// cross-call leakage.
+func TestPredictorResidualRVVDirtyVectorState(t *testing.T) {
+	if !useRVV {
+		t.Skip("CPU has no RVV")
+	}
+	rng := rand.New(rand.NewSource(29))
+	const width, height = 40, 40
+	pix := make([]uint32, width*height)
+	costs := make([]uint32, width*height)
+	var out [7]int
+	for round := 0; round < 2; round++ {
+		for i := range pix {
+			pix[i] = 0xff000000 | rng.Uint32()&0x00ffffff
+		}
+		if round == 0 {
+			for i := range pix {
+				pix[i] = 0xffffffff
+			}
+		}
+		// 脏化向量寄存器：对内部块跑代价内核。
+		for i := range costs {
+			costs[i] = 0xffffffff
+		}
+		predictorCostsBlockRVV(&costs[1*width+1], width*4, 16, &out)
+
+		x0, y0, rows := 5, 5, 11
+		for _, mode := range []int{0, 1, 2, 7, 11, 12, 13} {
+			want := make([]uint32, width*height)
+			for y := y0; y < y0+rows; y++ {
+				for x := x0; x < x0+16; x++ {
+					idx := y*width + x
+					pred := predict(mode, pix[idx-1], pix[idx-width], pix[idx-width-1], pix[idx-width+1])
+					want[idx] = subPixels(pix[idx], pred)
+				}
+			}
+			got := make([]uint32, width*height)
+			predictorResidualBlockRVV(mode, &got[y0*width+x0], &pix[y0*width+x0], width*4, rows)
+			for y := y0; y < y0+rows; y++ {
+				for x := x0; x < x0+16; x++ {
+					idx := y*width + x
+					if got[idx] != want[idx] {
+						t.Fatalf("round %d mode %d pixel (%d,%d): got %08x want %08x", round, mode, x, y, got[idx], want[idx])
+					}
+				}
+			}
+		}
+	}
+}

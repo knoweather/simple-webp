@@ -2,7 +2,8 @@
 
 - 测量日期：2026-12-30
 - 分支 / 提交：`asm` @ `2c20702`（`[DOC] refresh benchmark tables from the asm-branch rerun`）
-- 设备：Xiaomi 2608BPX34C（`lhasa`），Android 17（SDK 37），10 核
+- 设备：Xiaomi 2608BPX34C（`lhasa`，小米玄戒O3 / XRING O3，10 核全大核 6 超大核 + 4 大核，标称最高 4.35 GHz），Android 17（SDK 37）
+- 运行环境：**无 root 的 Termux**（未改 CPU governor、未锁频、未 root 提权）
 - Go：`go1.27.5 android/arm64`
 - 对照实现：libwebp 1.6.0，直接调用 C API（`WebPEncode` / `WebPDecodeRGBA`，不经过 Pillow）
 - 单核配置：`taskset -c 4`，Go `GOMAXPROCS=1`，libwebp `thread_level=0`；实测 `Cpus_allowed_list: 4`，测试时 CPU4 `scaling_max_freq` 约 2.544 GHz
@@ -101,6 +102,6 @@ Go Method 1 的结果为 927.4 ms / 4,295,518 B。`method=0` 是 libwebp 最快�
 
 - 对照的是 **libwebp 1.6.0 C API**，不是 README 中使用的 Pillow 12.2.0；运行环境是手机 ARM64，不是 README 表中的 x86 主机。两组数字不能直接比较。
 - 4 张 5568×5568 夜间卫星图（advis / aerowaves / nightvis / thunderstorm）不在克隆仓库中，这里使用仓库自带的合成 radar 生成器和夹具。
-- 手机 CPU 调频、发热和调度会造成轮间波动；q90 编码和 2048² 无损解码的波动已用脚注标出。结果说明的是这台机器、这个分支和这些输入，不能直接外推到其他 ARM 设备。
+- 手机 CPU 调频、发热和调度会造成轮间波动；q90 编码和 2048² 无损解码的波动已用脚注标出。测试在**无 root 的 Termux** 中进行，无法修改 governor、锁频或独占核心，频率完全受系统调度与温控影响；测试时 CPU4 的 `scaling_max_freq` 约 2.544 GHz，低于玄戒O3 标称的 4.35 GHz 峰值，因此这组单核数据不代表超大核的性能上限。结果说明的是这台机器、这个分支和这些输入，不能直接外推到其他 ARM 设备。
 - 本轮使用临时的 Go/C 同口径对比 harness（直接调用 libwebp C API），未提交到仓库。
 - 复现时注意：本机 `proxy.golang.org` 超时，Go 依赖通过 `GOPROXY=https://goproxy.cn,direct` 下载。
