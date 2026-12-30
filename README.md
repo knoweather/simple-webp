@@ -420,8 +420,9 @@ background load) are in [`docs/benchmark-report.md`](docs/benchmark-report.md).
 | Encode lossy, q75 (1281×721 crop) | 17.3 ms | 23.9 ms | 1.39× | 10,242 / 8,946 B (+14.5%) |
 | Encode lossless, Method 1 (1281×721 crop) | 33.5 ms | 11.6 ms | 0.35× | 56,750 / 309,270 B (−81.7%) |
 
-Per-image timings are the mean over the four images; the crop row is the
-single 1281×721 image. `Output` is the encoded stream size (or, for decode, n/a).
+The 4-image rows report per-image mean times and total output over the four
+images; the 1281×721 rows are the single crop. Parentheses give Go relative
+to Pillow.
 
 ### Single-core speedup across machines (Pillow ÷ Go, >1 = Go faster)
 
