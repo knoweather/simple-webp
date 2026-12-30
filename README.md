@@ -397,24 +397,25 @@ strict container validation, and a cross-decode against libwebp through Pillow
 
 ## Benchmark
 
-End-to-end comparison against Pillow 12.2.0 / libwebp 1.6.0: same machine, same
-physical core, Go and Pillow alternating for 3 rounds (mean), four 5568×5568
+Re-measured on 2026-12-30 with the `asm` branch code at commit 2185b34. End-to-end
+comparison against Pillow 12.2.0 / libwebp 1.6.0: same machine, same physical
+core, Go and Pillow alternating for 3 rounds (mean), four 5568×5568
 night-satellite images unless noted; `P/G = Pillow mean ÷ Go mean` (>1 means
 Go is faster).
 
-| Single-core P/G | Ryzen 9 5950X (Zen3, AVX2) | Xeon E5-2682 v4 (Broadwell, AVX2) | Xeon Gold 6230 (AVX-512) | Ryzen 9 3950X (Zen2, busy) | Ryzen 7 7840HS (Zen4, Windows) |
-|---|---|---|---|---|---|
-| lossy encode q75 | 1.13 | 1.10 | 1.11 | 1.05 | 2.81 |
-| lossy encode q50 (aerowaves) | 1.03 | 1.06 | 1.02 | 0.93 | 2.69 |
-| lossy encode q90 (aerowaves) | 1.53 | 1.53 | 1.50 | 1.40 | 4.55 |
-| lossless encode Method 1 | 1.34 | 1.50 | 1.39 | 1.14 | 1.76 |
-| lossy decode | 1.28 | 1.23 | 1.12 | 1.31 | 1.91 |
-| lossless decode | 1.26 | 1.35 | 1.23 | 1.32 | 1.69 |
+| Single-core P/G | Ryzen 9 5950X (Zen3, AVX2) | Xeon E5-2682 v4 (Broadwell, AVX2) | Xeon Gold 6230 (AVX-512) | Ryzen 7 7840HS (Zen4, Windows) |
+|---|---|---|---|---|
+| lossy encode q75 | 1.16 | 1.17 | 1.11 | 2.73 |
+| lossy encode q50 (aerowaves) | 1.05 | 1.08 | 1.02 | 2.50 |
+| lossy encode q90 (aerowaves) | 1.56 | 1.56 | 1.51 | 4.02 |
+| lossless encode Method 1 | 1.35 | 1.52 | 1.42 | 1.68 |
+| lossy decode | 1.23 | 1.22 | 1.10 | 1.91 |
+| lossless decode | 1.22 | 1.34 | 1.22 | 1.71 |
 
-Typical absolute times (Ryzen 9 5950X, single core): lossy q75 on four images 1252.6 ms
-vs Pillow 1417.0 ms; q90 aerowaves 3992.5 ms / 6,738,958 B vs 6120.4 ms /
-6,871,180 B; lossless encode 3660.3 ms vs 4897.0 ms; lossy decode 291.2 ms vs
-373.5 ms; lossless decode 445.9 ms vs 562.2 ms.
+Typical absolute times (Ryzen 9 5950X, single core): lossy q75 on four images
+1233.9 ms vs Pillow 1436.6 ms; q90 aerowaves 3929.4 ms / 6,738,958 B vs
+6132.2 ms / 6,871,180 B; lossless encode 3622.1 ms vs 4904.6 ms; lossy decode
+293.5 ms vs 360.6 ms; lossless decode 449.3 ms vs 549.6 ms.
 
 - At q75 the output is 1.8–8.4% larger per image (4.6% over four images) than
   libwebp, with aerowaves PSNR 33.40 dB vs 33.33 dB; at q90 it is 1.9% smaller.
@@ -422,11 +423,11 @@ vs Pillow 1417.0 ms; q90 aerowaves 3992.5 ms / 6,738,958 B vs 6120.4 ms /
   encoder retries with a soft mode-bit penalty and finally falls back to all-DC
   modes instead of returning a frame-too-large error; q90 now works. Lossless
   bitstreams are unchanged.
-- On Windows the Pillow lossy baseline is slower than on Linux, so the
-  7840HS P/G is higher; compare P/G within a machine only. The 3950X run took
-  place under background load, so its numbers are noisy. Earlier small-image
-  `go test -bench` and `FrameAt` measurements, and the summary of the
-  cross-machine rounds, are kept in `docs/optimization-log.md`.
+- On Windows the Pillow lossy baseline is slower than on Linux, so the 7840HS
+  P/G is higher; compare P/G within a machine only. The E5-2682 v4 and Gold 6230
+  hosts are shared machines with background load, so their numbers are noisier.
+  The earlier five-machine run (including the Ryzen 9 3950X workstation) is
+  summarized in `docs/optimization-log.md`.
 
 ## SIMD kernels
 
