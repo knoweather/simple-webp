@@ -3,6 +3,7 @@ package simple_webp
 import (
 	"testing"
 )
+
 // TestAddRawChunkRejectsDuplicates 校验：单实例 chunk 重复插入被拒绝，
 // ANMF 的载荷必须是一帧合法的帧，合法帧与未知类型仍然可以插入。
 //

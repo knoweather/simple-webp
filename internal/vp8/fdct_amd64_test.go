@@ -107,18 +107,19 @@ func TestSadBlock16AVX2MatchesScalar(t *testing.T) {
 // 的码流**。
 //
 // 单函数逐位对比只能说明变换本身没算错，但真正要保证的是「同一份输入，开不开
-// AVX2 都写出同一串字节」。这里把两个内核临时换回标量再编码一遍，逐字节比较；
-// 变换与 SAD 的结果只要有一位不同，模式选择或系数就会变，比较立刻失败。
+// AVX2 都写出同一串字节」。这里把正变换、逆变换与 SAD 三个内核临时换回标量再
+// 编码一遍，逐字节比较；任一内核的结果只要有一位不同，模式选择或系数就会变，
+// 比较立刻失败。
 //
 // TestAVX2KernelsMatchScalarBitstream checks that the AVX2 kernels produce
 // exactly the same bitstream as the scalar implementations.
 //
 // Comparing the transform alone only proves the maths is right; what actually
 // matters is that the same input yields the same bytes whether or not AVX2 is
-// in use. The two kernels are swapped back to scalar, the frame is encoded
-// again and the streams are compared byte by byte: a single differing bit in
-// the transform or in the SAD changes mode selection or coefficients and the
-// comparison fails immediately.
+// in use. The forward transform, the inverse transform and the SAD are swapped
+// back to scalar, the frame is encoded again and the streams are compared byte
+// by byte: a single differing bit in any kernel changes mode selection or
+// coefficients and the comparison fails immediately.
 func TestAVX2KernelsMatchScalarBitstream(t *testing.T) {
 	if !cpuHasAVX2() {
 		t.Skip("CPU has no AVX2")
@@ -142,14 +143,25 @@ func TestAVX2KernelsMatchScalarBitstream(t *testing.T) {
 	}{{64, 64, 50}, {96, 72, 75}, {129, 97, 30}, {160, 120, 90}} {
 		withAVX := encode(tc.w, tc.h, tc.q)
 
-		// 两个内核同时切回标量，确保差异不会被其中一个掩盖。
-		// Both kernels go back to scalar together so neither can mask a
-		// difference in the other.
+		// 所有内核同时切回标量，确保差异不会被其中一个掩盖：正变换、逆变换、
+		// 16x16 与 4x4 的 SAD、误差平方和；残差内核看 forceScalar。
+		// All kernels go back to scalar together so none can mask a difference
+		// in another: the forward transform, the inverse transform, the 16x16
+		// and 4x4 SADs and the SSE; the residual kernel checks forceScalar.
 		savedSAD := sadBlock16
+		savedIDCT := idct4x4Kernel
+		savedSAD4 := sadBlock4Kernel
+		savedSSE := ssePlaneKernel
 		forceScalar = true
 		sadBlock16 = sadBlock16Scalar
+		idct4x4Kernel = addIDCT4PlaneScalar
+		sadBlock4Kernel = sadBlock4Scalar
+		ssePlaneKernel = ssePlaneScalar
 		scalar := encode(tc.w, tc.h, tc.q)
 		sadBlock16 = savedSAD
+		idct4x4Kernel = savedIDCT
+		sadBlock4Kernel = savedSAD4
+		ssePlaneKernel = savedSSE
 		forceScalar = false
 
 		if !bytes.Equal(withAVX, scalar) {

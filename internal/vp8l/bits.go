@@ -9,6 +9,7 @@
 package vp8l
 
 import (
+	"encoding/binary"
 	"errors"
 	"io"
 )
@@ -44,6 +45,28 @@ func newBitReader(data []byte) *bitReader {
 // fill tops the window up to at least 57 buffered bits, or until the input is
 // exhausted.
 func (r *bitReader) fill() {
+	// 主路径：一次 64 位小端装载补满窗口里能容下的全部整字节（通常 6~7 个
+	// 字节），一条装载加掩码移位替代了逐字节循环。
+	// Main path: one 64-bit little-endian load tops the window up with as many
+	// whole bytes as fit (six or seven in practice), replacing the byte loop
+	// with one load, a mask and a shift.
+	if r.nbits < 56 && r.pos+8 <= len(r.data) {
+		k := (63 - int(r.nbits)) >> 3
+		x := binary.LittleEndian.Uint64(r.data[r.pos:])
+		x &= uint64(1)<<(8*k) - 1
+		r.bits |= x << r.nbits
+		r.pos += k
+		r.nbits += uint(8 * k)
+		return
+	}
+	// 尾部不足 8 字节：仍按 32 位块与单字节补齐。
+	// Fewer than eight tail bytes left: top up in 32-bit chunks and single
+	// bytes as before.
+	for r.nbits <= 32 && r.pos+4 <= len(r.data) {
+		r.bits |= uint64(binary.LittleEndian.Uint32(r.data[r.pos:])) << r.nbits
+		r.pos += 4
+		r.nbits += 32
+	}
 	for r.nbits <= 56 && r.pos < len(r.data) {
 		r.bits |= uint64(r.data[r.pos]) << r.nbits
 		r.pos++

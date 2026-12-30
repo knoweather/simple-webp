@@ -109,10 +109,8 @@ loop:
 		Get V11
 		Get V5
 		Get R1
-		I64Const $1
-		I64Add
 		I32WrapI64
-		I64Load $0
+		I64Load $1
 		I64x2ReplaceLane $0
 		I16x8ExtendLowI8x16U
 		Get V9
@@ -120,10 +118,8 @@ loop:
 		I16x8Add
 		Get V5
 		Get R2
-		I64Const $1
-		I64Add
 		I32WrapI64
-		I64Load $0
+		I64Load $1
 		I64x2ReplaceLane $0
 		I16x8ExtendLowI8x16U
 		I16x8Add

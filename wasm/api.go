@@ -1,17 +1,14 @@
 // Package wasm 将纯 Go 实现的 webp 解码器暴露给 WebAssembly / JavaScript。
 //
-// 本包的 WASM 构建是只读的：把 WebP 字节流解码为可直接绘制到 <canvas> 的 RGBA
-// 像素。编码功能有意不在范围内。
+// 本包把 WebP 字节流解码为可直接绘制到 <canvas> 的 RGBA 像素，另提供
+// 编码辅助函数供差分测试与 JS 侧互操作验证。
 //
 // 面向 JS 的绑定位于 wasm.go（build tag js&&wasm），由 Register() 接线；
 // 本文件存放与框架无关的逻辑，以便在普通宿主机上进行单元测试。
 //
 // Package wasm exposes the pure-Go webp decoder to WebAssembly /
-// JavaScript.
-//
-// The WASM build is read-only: it turns a WebP byte stream into RGBA pixels
-// that can be painted straight onto a <canvas>. Encoding is intentionally out
-// of scope.
+// JavaScript, along with encoding helpers for differential testing and JS
+// interop checks.
 //
 // The JS-facing bindings live in wasm.go (build tag js&&wasm) and are wired up
 // by Register(); this file holds the framework-independent logic so it can be
@@ -24,6 +21,18 @@ import (
 	"image/draw"
 
 	"github.com/knoweather/simple-webp"
+)
+
+const (
+	// rgbaBytesPerPixel 是直通 alpha 的 RGBA 每像素字节数。
+	// rgbaBytesPerPixel is the number of bytes per straight-alpha RGBA pixel.
+	rgbaBytesPerPixel = 4
+	// maxImageDimension 与编解码器的边长上限一致（VP8 与 VP8L 都存不下更大
+	// 的尺寸），在分配像素缓冲前就能拒绝非法入参。
+	// maxImageDimension matches the codec's per-side limit (neither VP8 nor
+	// VP8L can store a larger dimension), rejecting bad arguments before any
+	// pixel buffer is allocated.
+	maxImageDimension = 1 << 14
 )
 
 // DecodeResult 是解码结果，可直接拷贝进 canvas 的 ImageData。
@@ -273,6 +282,38 @@ func Info(data []byte) (*InfoResult, error) {
 	}, nil
 }
 
+// EncodeRGBA 把直通 alpha 的 RGBA 字节编码为 WebP。lossy 为 true 时按 quality
+// （0 表示默认 75）走有损编码，否则走无损编码；用于差分测试对比 libwebp。
+//
+// EncodeRGBA encodes straight-alpha RGBA bytes into WebP. When lossy is true it
+// uses lossy encoding at quality (0 means the default 75); otherwise it uses
+// lossless encoding. Used by differential tests against libwebp.
+func EncodeRGBA(rgba []byte, w, h int, lossy bool, quality int) ([]byte, error) {
+	// 有损 VP8 的边长上限比 VP8L 小一档，在分配像素缓冲前就拒绝。
+	// Lossy VP8 has a side limit one below VP8L's; reject before allocating
+	// the pixel buffer.
+	limit := maxImageDimension
+	if lossy {
+		limit--
+	}
+	if w <= 0 || h <= 0 || w > limit || h > limit {
+		return nil, fmt.Errorf("webp: invalid image size %dx%d", w, h)
+	}
+	// 用 int64 算长度，避免超大宽高在乘以每像素字节数时溢出。
+	// Use int64 for the size arithmetic so huge dimensions cannot overflow
+	// the multiply.
+	need := int64(w) * int64(h) * rgbaBytesPerPixel
+	if int64(len(rgba)) < need {
+		return nil, fmt.Errorf("webp: rgba data too short: got %d, want %d", len(rgba), need)
+	}
+	img := image.NewNRGBA(image.Rect(0, 0, w, h))
+	copy(img.Pix, rgba[:int(need)])
+	if lossy {
+		return simple_webp.EncodeLossyBytes(img, &simple_webp.LossyOptions{Quality: quality})
+	}
+	return simple_webp.EncodeBytes(img, nil)
+}
+
 // rgbaFromImage 把 image.Image 拷贝为直通 alpha 的 RGBA 字节切片。
 //
 // rgbaFromImage copies an image.Image into a straight-alpha RGBA byte slice.
@@ -280,13 +321,13 @@ func rgbaFromImage(img image.Image) ([]byte, error) {
 	b := img.Bounds()
 	w, h := b.Dx(), b.Dy()
 	var src *image.NRGBA
-	if n, ok := img.(*image.NRGBA); ok && n.Rect.Min.X == 0 && n.Rect.Min.Y == 0 {
-		src = n
-	} else {
-		src = image.NewNRGBA(image.Rect(0, 0, w, h))
-		draw.Draw(src, src.Bounds(), img, b.Min, draw.Src)
+	if n, ok := img.(*image.NRGBA); ok && n.Rect.Min.X == 0 && n.Rect.Min.Y == 0 && n.Stride == w*4 {
+		// 解码器每次都新建 NRGBA，调用方独占该像素缓冲，直接复用省一次整帧拷贝。
+		// The decoder allocates a fresh NRGBA per call and the caller takes
+		// ownership of the pixels; returning Pix avoids a full-frame copy.
+		return n.Pix, nil
 	}
-	out := make([]byte, len(src.Pix))
-	copy(out, src.Pix)
-	return out, nil
+	src = image.NewNRGBA(image.Rect(0, 0, w, h))
+	draw.Draw(src, src.Bounds(), img, b.Min, draw.Src)
+	return src.Pix, nil
 }

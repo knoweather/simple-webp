@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"image"
 	"math"
+	"math/rand"
 	"testing"
 
 	xwebp "golang.org/x/image/webp"
@@ -196,8 +197,7 @@ func TestRDPicksCheapestY16Mode(t *testing.T) {
 		d.leftMB, d.upMB[0] = savedLeft, savedUp
 		d.predict16(checkTopLeftPred(0, 0, m), 0, 0)
 		e.transformLuma16(0, 0)
-		e.loadCoeffsLuma16()
-		e.setMasksLuma16()
+		e.loadAndMaskLuma16()
 		e.reconstructLuma16(0, 0)
 		dist := ssePlane(d.y, e.srcY, 0, 0, 16)
 		rate := e.estimateLuma16Tokens(0) + e.estimateY16Mode(m)
@@ -227,6 +227,75 @@ func TestBitCostTable(t *testing.T) {
 		}
 		if got, want := bitCostTable[1][p], -math.Log2(1-prob); math.Abs(got-want) > 1e-12 {
 			t.Fatalf("one at %d: got %v, want %v", p, got, want)
+		}
+	}
+}
+
+// luma4SelectionReference 是选择排序候选表的直白对照实现：平局时严格小于
+// 才换位，排出顺序与历史码流一致。
+//
+// luma4SelectionReference is the straightforward reference for the selection
+// sort candidate list: strict comparison on ties, the order the historical
+// streams were built with.
+func luma4SelectionReference(sad *[10]int) [luma4Candidates]int {
+	vals := *sad
+	idx := [10]int{0, 1, 2, 3, 4, 5, 6, 7, 8, 9}
+	for i := 0; i < luma4Candidates; i++ {
+		min := i
+		for j := i + 1; j < 10; j++ {
+			if vals[j] < vals[min] {
+				min = j
+			}
+		}
+		vals[i], vals[min] = vals[min], vals[i]
+		idx[i], idx[min] = idx[min], idx[i]
+	}
+	var out [luma4Candidates]int
+	copy(out[:], idx[:luma4Candidates])
+	return out
+}
+
+// TestLuma4CandidatesFor 校验候选排序及其剪枝判定与选择排序参考实现一致，
+// 包括平局时的下标顺序与提前返回的候选数。
+//
+// TestLuma4CandidatesFor checks that the candidate ranking and its pruning
+// decision match the selection sort reference, tie order and returned
+// candidate count included.
+func TestLuma4CandidatesFor(t *testing.T) {
+	cases := [][10]int{
+		{5, 5, 3, 9, 9, 9, 9, 9, 9, 9},
+		{3, 5, 5, 9, 9, 9, 9, 9, 9, 9},
+		{1, 1, 1, 1, 1, 1, 1, 1, 1, 1},
+		{7, 7, 7, 0, 7, 7, 7, 7, 7, 7},
+		{0, 1, 1, 1, 1, 1, 1, 1, 1, 1},
+	}
+	rng := rand.New(rand.NewSource(7))
+	for i := 0; i < 20000; i++ {
+		var sad [10]int
+		for j := range sad {
+			if i%3 == 0 {
+				sad[j] = rng.Intn(4)
+			} else {
+				sad[j] = rng.Intn(1000)
+			}
+		}
+		cases = append(cases, sad)
+	}
+	for _, tc := range cases {
+		sad := tc
+		ref := luma4SelectionReference(&sad)
+		wantN := luma4Candidates
+		if tc[ref[0]] <= luma4PruneSAD && tc[ref[1]]*luma4DecisiveNum >= tc[ref[0]]*luma4DecisiveDen {
+			wantN = 1
+		}
+		got, n := luma4CandidatesFor(&sad)
+		if n != wantN {
+			t.Fatalf("sad %v: candidates = %d, want %d", tc, n, wantN)
+		}
+		for k := 0; k < n; k++ {
+			if got[k] != ref[k] {
+				t.Fatalf("sad %v: got %v, want %v", tc, got[:n], ref[:n])
+			}
 		}
 	}
 }

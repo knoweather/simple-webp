@@ -1,6 +1,8 @@
 package simple_webp
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"image"
 	"image/color"
 	"math"
@@ -190,5 +192,35 @@ func TestEncodeLossyDefaults(t *testing.T) {
 func TestEncodeLossyNilImage(t *testing.T) {
 	if _, err := EncodeLossyBytes(nil, nil); err == nil {
 		t.Fatal("expected an error for a nil image")
+	}
+}
+
+// TestEncodeLossyGoldenBytes 锁定有损码流的逐字节基准：同一输入、同一质量
+// 下编码器必须产出完全相同的字节（跨架构同样如此——AVX2 内核与标量回退、
+// purego 构建逐位一致）。下方的基准值随当前编码参数实测得到。
+//
+// TestEncodeLossyGoldenBytes pins the byte-exact lossy baseline: the same
+// input at the same quality has to produce the very same bytes (across
+// architectures too — the AVX2 kernels, the scalar fallback and the purego
+// build agree bit for bit). The baseline values below are measured with the
+// current encoder settings.
+func TestEncodeLossyGoldenBytes(t *testing.T) {
+	src := lossyTestImage(128, 96)
+	for _, tc := range []struct {
+		segment bool
+		bytes   int
+		sha     string
+	}{
+		{false, 468, "4a4476201cb0d6b63663389e6a694e68b94cc606ae9cff14bb2af70b41c37439"},
+		{true, 468, "4a4476201cb0d6b63663389e6a694e68b94cc606ae9cff14bb2af70b41c37439"},
+	} {
+		data, err := EncodeLossyBytes(src, &LossyOptions{Quality: 75, Segment: tc.segment})
+		if err != nil {
+			t.Fatalf("segment=%v: encode: %v", tc.segment, err)
+		}
+		sum := sha256.Sum256(data)
+		if got := hex.EncodeToString(sum[:]); len(data) != tc.bytes || got != tc.sha {
+			t.Fatalf("segment=%v: got %d bytes / %s, want %d bytes / %s", tc.segment, len(data), got, tc.bytes, tc.sha)
+		}
 	}
 }

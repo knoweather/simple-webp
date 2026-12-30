@@ -26,7 +26,7 @@ func TestHuffmanWriteRead(t *testing.T) {
 		e.writeHuffmanCode(h)
 		data := e.w.finish()
 		br := newBitReader(data)
-		got, err := readHuffmanCode(br, len(freq))
+		got, err := readHuffmanCode(br, len(freq), nil)
 		if err != nil {
 			t.Fatalf("case %d: %v (data % x)", ci, err, data)
 		}
@@ -38,7 +38,7 @@ func TestHuffmanWriteRead(t *testing.T) {
 		}
 		// 比对读回的符号表与写入前构建的码。
 		// Compare the decoded symbol table against the written code.
-		wantTree, err := buildHuffmanTree(h.lengths)
+		wantTree, err := buildHuffmanTree(h.lengths, nil)
 		if err != nil {
 			t.Fatalf("case %d: %v", ci, err)
 		}

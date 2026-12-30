@@ -126,7 +126,7 @@ func TestColorCacheEvents(t *testing.T) {
 	}
 	tokens := make([]token, len(pix))
 	for i, p := range pix {
-		tokens[i] = token{literal: p}
+		tokens[i] = literalToken(p)
 	}
 	events := buildEvents(pix, tokens, 8)
 	if len(events) != len(pix) {
@@ -140,7 +140,7 @@ func TestColorCacheEvents(t *testing.T) {
 			t.Fatalf("event %d is not a cache reference: %+v", i, events[i])
 		}
 	}
-	if got := chooseCacheBits(pix, tokens); got != 8 {
+	if got, _, _ := chooseCacheBits(pix, tokens, len(pix)); got != 8 {
 		t.Fatalf("chooseCacheBits returned %d for a fully cached image", got)
 	}
 }

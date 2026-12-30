@@ -43,8 +43,8 @@ type encoder struct {
 	//
 	// levels holds the quantized coefficients of the current macroblock and
 	// candLevels the scratch space for a candidate mode.
-	levels     [400]int32
-	candLevels [400]int32
+	levels     [mbCoeffs]int32
+	candLevels [mbCoeffs]int32
 	// lastNZ 记录每个 4x4 块的最后一个非零系数在扫描顺序里的位置加一（全零
 	// 记 0），由量化循环顺手填好。下标是系数基址除以十六：0..15 是十六个亮度
 	// 块，16..23 是色度的 Cb/Cr 各四块，24 是 Y2。
@@ -61,7 +61,7 @@ type encoder struct {
 	// Writing and estimating tokens both need to know where the EOB goes, which
 	// used to cost a sixteen position scan per block; quantisation already
 	// walks those coefficients, so it records the position on the way.
-	lastNZ [25]uint8
+	lastNZ [mbBlocks]uint8
 	// candLastNZ 与 candLevels 配套：评估候选模式时，lastNZ 会被每个候选
 	// 覆写，选中的候选若是较早评估的那个，恢复系数时也必须把 lastNZ 一起
 	// 恢复，否则 EOB 的位置会按最后一个候选算，码流与系数对不上。
@@ -70,7 +70,7 @@ type encoder struct {
 	// so when the winner was an earlier candidate its lastNZ has to be restored
 	// along with the levels, or the EOB position would follow the last
 	// candidate and the stream would not match the coefficients.
-	candLastNZ [25]uint8
+	candLastNZ [mbBlocks]uint8
 	// searchY16/searchCb/searchCr 记住模式搜索里赢家的重建像素。第一遍据此
 	// 不再重做宏块重建；第二遍没有搜索，仍然走完整的 buildMacroblock。
 	//
@@ -85,6 +85,13 @@ type encoder struct {
 	// predY4 holds the sixteen chosen 4x4 luma modes.
 	predY4 [4][4]uint8
 	qi     int
+	// qz 是四段各自的 Y1/Y2/UV 量化器，run 开头按 d.q 算一次，省掉每个 4x4
+	// 块都重新构造量化器（除法和移位每块两次）。
+	//
+	// qz holds the Y1/Y2/UV quantizers of the four segments, built once from
+	// d.q at the start of run, so no 4x4 block rebuilds them (two divisions
+	// per block).
+	qz [nSegment]quantSet
 	// filterLevel、sharpness 与 simpleFilter 决定帧头里的环路滤波参数；强度为
 	// 0 时解码端完全跳过滤波。
 	//
@@ -129,6 +136,51 @@ type encoder struct {
 	//
 	// rdScale scales the rate distortion trade-off factor.
 	rdScale float64
+	// modeBitPenalty 是亮度预测模式位在率失真代价里的额外权重（每比特折合
+	// 多少平方像素误差）：代价从 dist + λ·(token+mode) 变成
+	// dist + λ·token + (λ+modeBitPenalty)·mode。高质、大画幅时 4x4 模式位会
+	// 撑爆帧标签的 19 位首分区长度，重试时逐步加大它把模式位压回来。
+	//
+	// modeBitPenalty is the extra weight of luma prediction-mode bits in the
+	// rate distortion cost, in squared pixel error per bit: the cost changes
+	// from dist + lambda*(token+mode) to dist + lambda*token +
+	// (lambda+modeBitPenalty)*mode. At high quality on large frames the 4x4
+	// mode bits can overflow the 19 bit first-partition length, and retries
+	// raise this penalty to bend them back down.
+	modeBitPenalty float64
+	// forceDC 是首分区超限的最终兜底：全部宏块只写 16x16 DC 亮度模式与 DC
+	// 色度模式、关掉 skip 标志，因而首分区大小只与宏块数有关，有确定的
+	// 最坏上界。
+	//
+	// forceDC is the last-resort fallback when the first partition overflows:
+	// every macroblock writes only the 16x16 DC luma mode and the DC chroma
+	// mode with the skip flag disabled, so the first-partition size depends
+	// on the macroblock count alone and has a deterministic worst-case bound.
+	forceDC bool
+	// maxHdr 是首分区长度上限，默认 maxFirstPartition；测试可调小以在
+	// 小图上触发重试与兜底。
+	//
+	// maxHdr is the first-partition length limit, maxFirstPartition by
+	// default; tests lower it to trigger retries and the fallback on small
+	// images.
+	maxHdr int
+	// firstPartitionLen 记录上次 run 写出的首分区字节数。
+	//
+	// firstPartitionLen records the first-partition length of the last run.
+	firstPartitionLen int
+	// storePass1 为真时第一遍把每个宏块量化后的系数与 lastNZ 存下来，第二遍
+	// 直接恢复并写 token，不再重做预测、变换、量化与重建。宏块数超过
+	// pass1StoreMaxMB 时关闭（每宏块 825 字节，太大不划算）。
+	//
+	// storePass1 makes the first pass save the quantised coefficients and lastNZ
+	// of every macroblock, so the second pass restores them and writes the tokens
+	// without redoing prediction, transforms, quantisation and reconstruction.
+	// It turns off above pass1StoreMaxMB macroblocks (825 bytes per macroblock,
+	// too much for huge frames).
+	storePass1  bool
+	pass1Levels []int16
+	pass1LastNZ []uint8
+	pass1Skip   []uint8
 }
 
 // mbDecision 记录一个宏块的模式决策：亮度走的是整块 16x16 还是十六个 4x4
@@ -168,6 +220,16 @@ const maxCoeffLevel = 2048
 const (
 	fdctC1 = 85627 // 65536 * cos(pi/8) * sqrt(2)
 	fdctC2 = 35468 // 65536 * sin(pi/8) * sqrt(2)
+)
+
+// mbCoeffs 与 mbBlocks 是一个宏块的系数个数与 4x4 块数；maxFrameDimension
+// 是 VP8 帧边长上限。
+// mbCoeffs and mbBlocks are the coefficients and 4x4 blocks of one
+// macroblock; maxFrameDimension is the frame side limit of VP8.
+const (
+	mbCoeffs          = 400
+	mbBlocks          = 25
+	maxFrameDimension = 16383
 )
 
 // Encode 把 4:2:0 的 YCbCr 图像编码为 VP8 关键帧。quality 取 0（最小体积）到
@@ -240,10 +302,9 @@ func EncodeWithOptions(src *image.YCbCr, opt Options) ([]byte, error) {
 		return nil, ErrInvalid
 	}
 	w, h := src.Rect.Dx(), src.Rect.Dy()
-	if w <= 0 || h <= 0 || w > 16383 || h > 16383 {
+	if w <= 0 || h <= 0 || w > maxFrameDimension || h > maxFrameDimension {
 		return nil, ErrInvalid
 	}
-	e := newEncoder(w, h, src, opt.Quality)
 	level := opt.FilterLevel
 	if level < 0 {
 		level = autoFilterLevel(opt.Quality)
@@ -251,11 +312,14 @@ func EncodeWithOptions(src *image.YCbCr, opt Options) ([]byte, error) {
 	if level > 63 {
 		level = 63
 	}
-	e.filterLevel = level
-	e.simpleFilter = opt.SimpleFilter
-	e.sharpness = clipInt(opt.Sharpness, 0, 7)
+	s := frameSettings{
+		quality:      opt.Quality,
+		filterLevel:  level,
+		simpleFilter: opt.SimpleFilter,
+		sharpness:    clipInt(opt.Sharpness, 0, 7),
+	}
 	if !opt.Segment {
-		return e.run()
+		return encodePlan(src, s, segPlan{})
 	}
 
 	// 逐段量化：按活动度制订方案，分别用「不分段」「常规步长」「双倍步长」
@@ -270,12 +334,8 @@ func EncodeWithOptions(src *image.YCbCr, opt Options) ([]byte, error) {
 	// mostly skipped outright and gain nothing from a coarser quantizer. The
 	// race keeps the size from growing when a plan does not pay off.
 	var best []byte
-	attempt := func(enc *encoder, plan segPlan) error {
-		enc.seg = plan
-		if plan.enabled {
-			setupSegmentQuant(&enc.d, enc.qi, plan.delta)
-		}
-		data, err := enc.run()
+	attempt := func(plan segPlan) error {
+		data, err := encodePlan(src, s, plan)
 		if err != nil {
 			return err
 		}
@@ -284,38 +344,129 @@ func EncodeWithOptions(src *image.YCbCr, opt Options) ([]byte, error) {
 		}
 		return nil
 	}
-	// 第一次尝试直接复用已按选项配置好的 e，省掉一次整帧缓冲分配。
-	// The first attempt reuses e, which is already configured from the
-	// options, so one full set of frame buffers is not allocated twice.
-	if err := attempt(e, segPlan{}); err != nil {
+	if err := attempt(segPlan{}); err != nil {
 		return nil, err
 	}
-	base := planSegments(src, e.d.mbw, e.d.mbh, e.qi)
+	base := planSegments(src, (w+15)>>4, (h+15)>>4, quantIndex(opt.Quality))
 	if base.enabled {
-		enc := newEncoder(w, h, src, opt.Quality)
-		enc.filterLevel = level
-		enc.simpleFilter = opt.SimpleFilter
-		enc.sharpness = e.sharpness
-		if err := attempt(enc, base); err != nil {
+		if err := attempt(base); err != nil {
 			return nil, err
 		}
 		// 双倍步长：平坦侧再粗一档，只有不越出索引上限时才参与竞赛。
 		// Double the step: one more notch on the flat side, racing only when
 		// it stays inside the index range.
 		d2 := 2 * int(base.delta[2])
-		if d2 > 0 && e.qi+2*d2 <= 127 {
+		if d2 > 0 && quantIndex(opt.Quality)+2*d2 <= 127 {
 			wide := base
 			wide.delta = [nSegment]int8{0, 0, int8(d2), int8(2 * d2)}
-			enc := newEncoder(w, h, src, opt.Quality)
-			enc.filterLevel = level
-			enc.simpleFilter = opt.SimpleFilter
-			enc.sharpness = e.sharpness
-			if err := attempt(enc, wide); err != nil {
+			if err := attempt(wide); err != nil {
 				return nil, err
 			}
 		}
 	}
 	return best, nil
+}
+
+// frameSettings 是一次编码尝试共用的逐帧选项；modeBitPenalty 与分段方案
+// 随重试变化，不在其中。
+//
+// frameSettings are the per-frame options shared by every attempt; the
+// mode-bit penalty and the segmentation plan vary between retries and live
+// outside it.
+type frameSettings struct {
+	quality      int
+	filterLevel  int
+	simpleFilter bool
+	sharpness    int
+	// maxHdr 覆盖首分区长度上限，0 表示用 maxFirstPartition；测试调小它
+	// 以便在小图上走重试与兜底。
+	//
+	// maxHdr overrides the first-partition length limit; zero means
+	// maxFirstPartition. Tests lower it to exercise retries and the fallback
+	// on small images.
+	maxHdr int
+}
+
+// penaltySchedule 是首分区超限后逐次尝试的亮度模式位惩罚；从 4 起翻倍，
+// 直到把模式位压回首分区上限之内。
+//
+// penaltySchedule is the luma mode-bit penalty tried after a first-partition
+// overflow, doubling from 4 until the mode bits fit under the limit.
+var penaltySchedule = []float64{4, 8, 16, 32, 64, 128, 256, 512}
+
+// encodeAttempt 按一组固定参数新建编码器并跑一遍完整编码；返回编码器本身
+// 以便调用方读取首分区长度。
+//
+// encodeAttempt builds a fresh encoder for one fixed parameter set and runs one
+// complete encode; it returns the encoder so the caller can read the
+// first-partition length.
+func encodeAttempt(src *image.YCbCr, s frameSettings, plan segPlan, penalty float64, forceDC bool) (*encoder, []byte, error) {
+	w, h := src.Rect.Dx(), src.Rect.Dy()
+	e := newEncoder(w, h, src, s.quality)
+	e.filterLevel = s.filterLevel
+	e.simpleFilter = s.simpleFilter
+	e.sharpness = s.sharpness
+	e.modeBitPenalty = penalty
+	e.forceDC = forceDC
+	if s.maxHdr > 0 {
+		e.maxHdr = s.maxHdr
+	}
+	e.seg = plan
+	if plan.enabled {
+		setupSegmentQuant(&e.d, e.qi, plan.delta)
+	}
+	if forceDC {
+		// 兜底不写 skip 标志，解码器把每个宏块都当作不跳过。
+		// The fallback emits no skip flag; the decoder treats every macroblock
+		// as not skipped.
+		e.d.useSkipProb = false
+	}
+	data, err := e.run()
+	return e, data, err
+}
+
+// encodePlan 编码一个分段方案。先用零惩罚跑一遍，得到与原有行为完全一致
+// 的码流；只有首分区超出上限（ErrTooLarge）时才逐级加大模式位惩罚重试，
+// 仍不行则用只写 DC 模式且不带分段的兜底，再不行返回包装过的 ErrTooLarge。
+//
+// encodePlan encodes one segmentation plan. It first runs with no penalty,
+// producing exactly the stream the encoder wrote before; only when the first
+// partition overflows (ErrTooLarge) does it retry with a growing mode-bit
+// penalty, then fall back to the DC-only unsegmented coding, and report the
+// wrapped ErrTooLarge if even that does not fit.
+func encodePlan(src *image.YCbCr, s frameSettings, plan segPlan) ([]byte, error) {
+	_, data, err := encodeAttempt(src, s, plan, 0, false)
+	if err == nil {
+		return data, nil
+	}
+	if errors.Cause(err) != ErrTooLarge {
+		return nil, err
+	}
+	for _, p := range penaltySchedule {
+		_, data, err = encodeAttempt(src, s, plan, p, false)
+		if err == nil {
+			return data, nil
+		}
+		if errors.Cause(err) != ErrTooLarge {
+			return nil, err
+		}
+	}
+	// 兜底：全 DC 且不分段，首分区只随宏块数增长，见 allDCFirstPartitionBound。
+	// Fallback: all-DC and unsegmented, so the first partition depends on the
+	// macroblock count alone; see allDCFirstPartitionBound.
+	return encodeAllDCFallback(src, s)
+}
+
+// encodeAllDCFallback 跑最终兜底：全 DC、无 skip 标志、不分段。
+//
+// encodeAllDCFallback runs the final fallback: all DC, no skip flag, no
+// segmentation.
+func encodeAllDCFallback(src *image.YCbCr, s frameSettings) ([]byte, error) {
+	_, data, err := encodeAttempt(src, s, segPlan{}, 0, true)
+	if err != nil {
+		return nil, err
+	}
+	return data, nil
 }
 
 // EncodeToTarget 在给定选项的基础上做码率控制：在质量 0..100 之间二分，返回
@@ -430,6 +581,7 @@ func newEncoder(w, h int, src *image.YCbCr, quality int) *encoder {
 
 	e.qi = quantIndex(quality)
 	e.rdScale = rdScaleDefault
+	e.maxHdr = maxFirstPartition
 	setupSegmentQuant(d, e.qi, [nSegment]int8{})
 
 	e.srcY = newPlane(d.mbw*16, d.mbh*16, 4)
@@ -437,6 +589,15 @@ func newEncoder(w, h int, src *image.YCbCr, quality int) *encoder {
 	e.srcCr = newPlane(d.mbw*8, d.mbh*8, 0)
 	e.loadSource(src)
 	e.decisions = make([]mbDecision, d.mbw*d.mbh)
+	// 第一遍系数缓存：宏块数在门槛内才分配。
+	// The pass-one coefficient cache: allocated only when the macroblock count
+	// is under the ceiling.
+	if n := d.mbw * d.mbh; n <= pass1StoreMaxMB {
+		e.storePass1 = true
+		e.pass1Levels = make([]int16, n*mbCoeffs)
+		e.pass1LastNZ = make([]uint8, n*mbBlocks)
+		e.pass1Skip = make([]uint8, n)
+	}
 
 	e.hdr.init()
 	e.tok.init()
@@ -451,6 +612,12 @@ func newEncoder(w, h int, src *image.YCbCr, quality int) *encoder {
 func (e *encoder) loadSource(src *image.YCbCr) {
 	d := &e.d
 	baseY := src.Rect.Min.Y*src.YStride + src.Rect.Min.X
+	padW := d.mbw * 16
+	// 每行先整段复制有效像素，再把右侧补齐列填成最后一列的值；原实现逐像素
+	// 判断是否越界，整幅图少了上亿次分支与下标乘法。
+	// Each row copies the real pixels in one go, then fills the right padding
+	// columns with the last pixel; the old per-pixel bounds check cost hundreds
+	// of millions of branches and index multiplies per frame.
 	for y := 0; y < d.mbh*16; y++ {
 		sy := y
 		if sy >= d.height {
@@ -458,17 +625,18 @@ func (e *encoder) loadSource(src *image.YCbCr) {
 		}
 		row := e.srcY.at(0, y)
 		srow := baseY + sy*src.YStride
-		for x := 0; x < d.mbw*16; x++ {
-			sx := x
-			if sx >= d.width {
-				sx = d.width - 1
+		copy(e.srcY.pix[row:row+d.width], src.Y[srow:srow+d.width])
+		if padW > d.width {
+			last := src.Y[srow+d.width-1]
+			for x := d.width; x < padW; x++ {
+				e.srcY.pix[row+x] = last
 			}
-			e.srcY.pix[row+x] = src.Y[srow+sx]
 		}
 	}
 
 	cw, ch := (d.width+1)/2, (d.height+1)/2
 	baseC := (src.Rect.Min.Y/2)*src.CStride + src.Rect.Min.X/2
+	padC := d.mbw * 8
 	for _, pl := range [2]struct {
 		dst *plane
 		src []byte
@@ -480,12 +648,12 @@ func (e *encoder) loadSource(src *image.YCbCr) {
 			}
 			row := pl.dst.at(0, y)
 			srow := baseC + sy*src.CStride
-			for x := 0; x < d.mbw*8; x++ {
-				sx := x
-				if sx >= cw {
-					sx = cw - 1
+			copy(pl.dst.pix[row:row+cw], pl.src[srow:srow+cw])
+			if padC > cw {
+				last := pl.src[srow+cw-1]
+				for x := cw; x < padC; x++ {
+					pl.dst.pix[row+x] = last
 				}
-				pl.dst.pix[row+x] = pl.src[srow+sx]
 			}
 		}
 	}
@@ -501,6 +669,14 @@ func (e *encoder) loadSource(src *image.YCbCr) {
 // an error instead of a stream whose tag silently wraps into the neighbouring
 // fields.
 func (e *encoder) run() ([]byte, error) {
+	for i := range e.qz {
+		q := e.d.q[i]
+		e.qz[i] = quantSet{
+			y1: [2]quantizer{newQuantizer(int32(q.y1[0])), newQuantizer(int32(q.y1[1]))},
+			y2: [2]quantizer{newQuantizer(int32(q.y2[0])), newQuantizer(int32(q.y2[1]))},
+			uv: [2]quantizer{newQuantizer(int32(q.uv[0])), newQuantizer(int32(q.uv[1]))},
+		}
+	}
 	// 第一遍只统计每个 token 概率条目上的 0/1 次数，不产出字节；据此把默认
 	// 概率表调整成本帧自己的统计，第二遍用调整后的表真正编码。模式决策与量化
 	// 都与概率无关，所以两遍得到完全相同的系数与重建。
@@ -522,13 +698,24 @@ func (e *encoder) run() ([]byte, error) {
 	e.replay = true
 	e.hdr.init()
 	e.tok.init()
-	e.resetReconstruction()
+	if e.storePass1 {
+		// 第二遍直接用第一遍缓存的系数写 token，不做预测与重建，像素平面保持
+		// 第一遍的结果（它已与解码端逐像素一致）；只需把宏块状态清零。
+		// The second pass writes tokens from the pass-one coefficient cache
+		// without prediction or reconstruction, so the pixel planes keep the
+		// first pass's result (already pixel identical to the decoder's); only
+		// the macroblock state is cleared.
+		e.resetMBState()
+	} else {
+		e.resetReconstruction()
+	}
 	e.writeHeader()
 	e.encodeAll()
 
 	d := &e.d
 	hdr := e.hdr.finish()
-	if err := checkFirstPartition(len(hdr)); err != nil {
+	e.firstPartitionLen = len(hdr)
+	if err := e.checkFirstPartition(len(hdr)); err != nil {
 		return nil, err
 	}
 	tok := e.tok.finish()
@@ -556,10 +743,82 @@ const maxFirstPartition = 1<<19 - 1
 // the neighbouring tag fields and a decoder would read a different partition
 // layout, so it is an error instead.
 func checkFirstPartition(n int) error {
-	if n > maxFirstPartition {
-		return errors.Wrapf(ErrTooLarge, "first partition is %d bytes, the frame tag allows %d", n, maxFirstPartition)
+	return checkFirstPartitionLimit(n, maxFirstPartition)
+}
+
+// checkFirstPartitionLimit 按给定上限检查首分区长度，checkFirstPartition 与
+// 编码器的 maxHdr 都经由它比较，错误文案与包装方式一致。
+//
+// checkFirstPartitionLimit checks the first-partition length against a given
+// limit; both checkFirstPartition and the encoder's maxHdr compare through
+// it, with the same message and wrapping.
+func checkFirstPartitionLimit(n, limit int) error {
+	if n > limit {
+		return errors.Wrapf(ErrTooLarge, "first partition is %d bytes, the frame tag allows %d", n, limit)
 	}
 	return nil
+}
+
+// allDCFirstPartitionBound 返回全 DC 兜底（forceDC）码流首分区的字节数上界，
+// 只与宏块数有关：兜底帧里每个宏块固定写 4 个判决（Y16 标志 1、Y16 DC 模式
+// 两位 0、色度 DC 模式一位 0），skip 标志关闭、分段关闭，所以首分区的长度由
+// 宏块数与固定的控制头决定，与图像内容无关。
+//
+// allDCFirstPartitionBound returns an upper bound in bytes on the first
+// partition of a DC-only fallback (forceDC) stream, depending on the macroblock
+// count alone: every macroblock in the fallback writes four fixed decisions
+// (the Y16 flag 1, the two Y16 DC mode bits 0 and the chroma DC mode bit 0),
+// with the skip flag and segmentation disabled, so the first-partition length
+// is fixed by the macroblock count and the constant control header, whatever
+// the image content.
+//
+// 上界按算术编码的代价算：每个判决的代价不超过该判决的编码代价，另加初始 24
+// 位窗口、收尾 32 位冲刷与定稿取整的余量。token 概率更新项每项最多写一个
+// 更新标志加 8 位均匀分布的新值，取两种标志代价的较大者。
+//
+// The bound uses the arithmetic coding cost: every decision costs at most its
+// coding cost, plus the 24 bit initial window, the 32 bit flush and rounding
+// margin. Each token probability update writes at most one update flag plus
+// eight uniform bits, so the larger of the two flag costs is taken.
+func allDCFirstPartitionBound(mbw, mbh int) int {
+	// 控制头固定字段：色彩标志 2、分段位 1、滤波类型 1 + 强度 6 + 锐度 3 +
+	// LF delta 1、分区数 2、量化索引 7 + 五个零增量各 1、刷新位 1、skip
+	// 概率标志 1。全部是等概率判决，每位 1 bit。
+	bits := 2.0 + 1 + 1 + 6 + 3 + 1 + 2 + 7 + 5 + 1 + 1
+	for i := range tokenUpdateProb {
+		for j := range tokenUpdateProb[i] {
+			for k := range tokenUpdateProb[i][j] {
+				for l := range tokenUpdateProb[i][j][k] {
+					p := tokenUpdateProb[i][j][k][l]
+					c0, c1 := costBit(p, false), costBit(p, true)
+					if c1 > c0 {
+						bits += c1
+					} else {
+						bits += c0
+					}
+					bits += 8 // 更新值时写 8 位均匀分布的新概率 / 8 uniform bits for the new value
+				}
+			}
+		}
+	}
+	perMB := costBit(145, true) + costBit(156, false) + costBit(163, false) + costBit(142, false)
+	bits += float64(mbw*mbh) * perMB
+	// 24 位初始窗口（count 初值 -24）加上收尾的 32 位冲刷，再留 4 字节余量。
+	// The 24 bit initial window (count starts at -24), the 32 bit flush, and a
+	// four byte margin.
+	return int(math.Ceil(bits/8)) + 3 + 4 + 4
+}
+
+// checkFirstPartition 按本编码器的 maxHdr 检查首分区长度。
+//
+// checkFirstPartition checks the first-partition length against this encoder's
+// maxHdr.
+func (e *encoder) checkFirstPartition(n int) error {
+	limit := e.maxHdr
+	if limit <= 0 {
+		limit = maxFirstPartition
+	}
+	return checkFirstPartitionLimit(n, limit)
 }
 
 // encodeAll 按光栅顺序编码全部宏块。
@@ -588,6 +847,15 @@ func (e *encoder) resetReconstruction() {
 	d.y.initBorders()
 	d.cb.initBorders()
 	d.cr.initBorders()
+	e.resetMBState()
+}
+
+// resetMBState 清空宏块级状态（上方/左侧宏块、段号），不碰像素平面。
+//
+// resetMBState clears the macroblock level state (above/left macroblocks and
+// the segment index) without touching the pixel planes.
+func (e *encoder) resetMBState() {
+	d := &e.d
 	d.upMB = make([]mbState, d.mbw)
 	d.leftMB = mbState{}
 	d.segment = 0
@@ -737,8 +1005,12 @@ func (e *encoder) writeHeader() {
 			}
 		}
 	}
-	h.putBit(uniformProb, true)
-	h.putUint(uniformProb, 8, uint32(e.d.skipProb))
+	if e.d.useSkipProb {
+		h.putBit(uniformProb, true)
+		h.putUint(uniformProb, 8, uint32(e.d.skipProb))
+	} else {
+		h.putBit(uniformProb, false)
+	}
 }
 
 // encodeMB 编码一个宏块：按率失真准则选模式、变换量化、写模式位与残差
@@ -766,7 +1038,15 @@ func (e *encoder) encodeMB(mbx, mby int) {
 	// the macroblock, so they have to be fetched before the prediction.
 	d.loadTopRight(mbx, mby)
 
-	if e.replay {
+	if e.forceDC {
+		// 兜底：所有宏块只写 16x16 DC 模式与 DC 色度模式，两遍都一样。
+		// Fallback: every macroblock writes only the 16x16 DC and the DC chroma
+		// mode, in both passes.
+		d.usePredY16 = true
+		d.predY16 = predDC
+		d.predC8 = predDC
+		e.decisions[mby*d.mbw+mbx] = mbDecision{useY16: true, predY16: predDC, predC8: predDC}
+	} else if e.replay {
 		// 第二遍沿用第一遍的决策，不再搜索模式。
 		// The second pass reuses the decisions of the first pass and searches
 		// no modes again.
@@ -795,15 +1075,29 @@ func (e *encoder) encodeMB(mbx, mby int) {
 	}
 
 	// 第一遍的模式搜索已经把赢家的系数与重建像素留在编码器里，不必再做一遍。
-	// 第二遍（replay）没有搜索，以及关闭复用的对照路径，仍需完整算出并重建。
+	// 第二遍（replay）没有搜索：开了第一遍缓存时直接恢复系数与 lastNZ，写
+	// token 用不到重建像素，也不再预测；没开缓存（画幅过大）以及关闭复用的
+	// 对照路径仍完整算出并重建。
 	// The first pass's mode search already left the winner's levels and pixels
-	// in the encoder. The replay pass did no search, and the comparison path
-	// with reuse disabled, still compute and reconstruct in full.
-	if e.replay || !reuseSearchLevels {
-		e.buildMacroblock(mbx, mby, bx, by, cx, cy)
+	// in the encoder. The replay pass did no search: with the pass-one cache on
+	// it restores the coefficients and lastNZ directly, since writing tokens
+	// needs no reconstructed pixels and no prediction; without the cache (frame
+	// too large) and on the comparison path with reuse disabled it still
+	// computes and reconstructs in full.
+	var skip bool
+	if e.replay && e.storePass1 {
+		idx := mby*d.mbw + mbx
+		e.restorePass1MB(idx)
+		skip = e.pass1Skip[idx] != 0
+	} else {
+		if e.replay || !reuseSearchLevels || e.forceDC {
+			e.buildMacroblock(mbx, mby, bx, by, cx, cy)
+		}
+		skip = e.levelsAreZero()
 	}
-
-	skip := e.levelsAreZero()
+	if e.forceDC {
+		skip = false
+	}
 
 	// 段号位写在 skip 位之前，与解码器 reconstruct 的读取顺序一致。
 	// The segment ID bits precede the skip bit, the order the decoder's
@@ -837,6 +1131,18 @@ func (e *encoder) encodeMB(mbx, mby int) {
 		d.leftMB.nzMask = 0
 		d.upMB[mbx].nzMask = 0
 	}
+	// 第一遍在这里把本宏块的量化结果存进缓存；必须在写完 token 之后，此时
+	// levels/lastNZ 已是最终赢家，且写 token 不改它们。
+	// The first pass caches this macroblock's quantised result here, after the
+	// tokens are written: the levels and lastNZ are the final winner's by now
+	// and writing tokens does not change them.
+	if !e.replay && e.storePass1 {
+		idx := mby*d.mbw + mbx
+		e.storePass1MB(idx)
+		if skip {
+			e.pass1Skip[idx] = 1
+		}
+	}
 }
 
 // copyBlockFromPlane 把平面上 (x,y) 起的 size×size 像素复制到 dst。
@@ -867,6 +1173,54 @@ func copyBlockToPlane(p *plane, x, y, size int, src []byte) {
 // It is a variable so tests can disable the reuse and compare the old path.
 var reuseSearchLevels = true
 
+// pass1StoreMaxMB 是启用第一遍结果缓存（第二遍直接复用系数）的最大宏块数：
+// 约 131072 个宏块（5568² 是 121104 个）以下才值得花每宏块 825 字节的内存，
+// 更大的画幅退回第二遍重建的旧路径。
+//
+// pass1StoreMaxMB is the macroblock-count ceiling for the pass-one result cache
+// (the second pass reuses the coefficients): only up to about 131072
+// macroblocks (5568^2 is 121104) is 825 bytes per macroblock worth it; larger
+// frames fall back to rebuilding in the second pass.
+const pass1StoreMaxMB = 1 << 17
+
+// levelStoreBias 是系数缓存的偏置：level 落在 [-maxCoeffLevel, +maxCoeffLevel]，
+// 加偏置后落在 [0, 2*maxCoeffLevel]，装进 int16 不丢值（+2048 直接存 int16 会
+// 溢出成 -2048）。
+//
+// levelStoreBias is the bias of the coefficient cache: levels stay within
+// [-maxCoeffLevel, +maxCoeffLevel], so after the bias they sit in
+// [0, 2*maxCoeffLevel] and fit an int16 without loss (+2048 stored raw would
+// wrap to -2048).
+const levelStoreBias = maxCoeffLevel
+
+// storePass1MB 把第 idx 个宏块当前的量化系数与 lastNZ 存进缓存。
+//
+// storePass1MB saves the current quantised coefficients and lastNZ of
+// macroblock idx into the cache.
+func (e *encoder) storePass1MB(idx int) {
+	base := idx * mbCoeffs
+	dst := e.pass1Levels[base : base+mbCoeffs]
+	for i, v := range e.levels {
+		dst[i] = int16(v + levelStoreBias)
+	}
+	nz := idx * mbBlocks
+	copy(e.pass1LastNZ[nz:nz+mbBlocks], e.lastNZ[:])
+}
+
+// restorePass1MB 把缓存里第 idx 个宏块的量化系数与 lastNZ 恢复回来。
+//
+// restorePass1MB restores the cached quantised coefficients and lastNZ of
+// macroblock idx.
+func (e *encoder) restorePass1MB(idx int) {
+	base := idx * 400
+	src := e.pass1Levels[base : base+400]
+	for i, v := range src {
+		e.levels[i] = int32(v) - levelStoreBias
+	}
+	nz := idx * 25
+	copy(e.lastNZ[:], e.pass1LastNZ[nz:nz+25])
+}
+
 // buildMacroblock 用选中的模式算出宏块的残差系数并重建像素：亮度按整块
 // 16x16 或十六个 4x4 块，色度按 8x8。
 //
@@ -878,8 +1232,7 @@ func (e *encoder) buildMacroblock(mbx, mby, bx, by, cx, cy int) {
 	if d.usePredY16 {
 		d.predict16(checkTopLeftPred(mbx, mby, d.predY16), bx, by)
 		e.transformLuma16(bx, by)
-		e.loadCoeffsLuma16()
-		e.setMasksLuma16()
+		e.loadAndMaskLuma16()
 		e.reconstructLuma16(mbx, mby)
 	} else {
 		// 4x4 模式下没有 Y2 块，那一段系数必须清零，否则 skip 判断会看错。
@@ -894,8 +1247,7 @@ func (e *encoder) buildMacroblock(mbx, mby, bx, by, cx, cy int) {
 				x, y := bx+i*4, by+j*4
 				d.predict4(d.predY4[j][i], x, y)
 				e.transformLuma4(n, x, y)
-				e.loadCoeffsLuma4(n)
-				e.setMasksLuma4(n)
+				e.loadAndMaskLuma4(n)
 				d.addResidual4(x, y, n)
 			}
 		}
@@ -904,8 +1256,7 @@ func (e *encoder) buildMacroblock(mbx, mby, bx, by, cx, cy int) {
 	d.predict8(d.cb, cm, cx, cy)
 	d.predict8(d.cr, cm, cx, cy)
 	e.transformChroma(cx, cy)
-	e.loadCoeffsChroma()
-	e.setMasksChroma()
+	e.loadAndMaskChroma()
 	e.reconstructChroma(mbx, mby)
 }
 
@@ -931,8 +1282,7 @@ func (e *encoder) levelsAreZero() bool {
 // block.
 func (e *encoder) transformLuma16(bx, by int) {
 	d := &e.d
-	q := d.q[d.segment]
-	acq, acBias := int32(q.y1[1]), quantBias(int32(q.y1[1]))
+	acQ := &e.qz[d.segment].y1[1]
 	var dc [16]int32
 	for n := 0; n < 16; n++ {
 		x, y := bx+(n%4)*4, by+(n/4)*4
@@ -940,37 +1290,19 @@ func (e *encoder) transformLuma16(bx, by int) {
 		e.residual(d.y, e.srcY, x, y, &blk)
 		fdct4x4(&blk)
 		dc[n] = blk[0]
-		e.levels[16*n] = 0
-		last := 0
-		for z := 1; z < 16; z++ {
-			lv := quantize(blk[z], acq, acBias)
-			e.levels[16*n+z] = lv
-			if lv != 0 {
-				if p := int(zigzagPos[z]) + 1; p > last {
-					last = p
-				}
-			}
-		}
-		e.lastNZ[n] = uint8(last)
+		out := (*[16]int32)(e.levels[16*n : 16*n+16])
+		m := quantize16(&blk, out, acQ)
+		out[0] = 0
+		e.lastNZ[n] = lastNZFromMask(m &^ 1)
 	}
 	fwht4x4(&dc)
-	y2dc, y2ac := int32(q.y2[0]), int32(q.y2[1])
-	dcBias, acBias2 := quantBias(y2dc), quantBias(y2ac)
-	last := 0
-	for i := 0; i < 16; i++ {
-		qq, bias := y2ac, acBias2
-		if i == 0 {
-			qq, bias = y2dc, dcBias
-		}
-		lv := quantize(dc[i], qq, bias)
-		e.levels[384+i] = lv
-		if lv != 0 {
-			if p := int(zigzagPos[i]) + 1; p > last {
-				last = p
-			}
-		}
-	}
-	e.lastNZ[24] = uint8(last)
+	y2dcQ := &e.qz[d.segment].y2[0]
+	y2acQ := &e.qz[d.segment].y2[1]
+	out := (*[16]int32)(e.levels[384:400])
+	m := quantize16(&dc, out, y2acQ)
+	lv := y2dcQ.level(dc[0])
+	out[0] = lv
+	e.lastNZ[24] = lastNZFromMask(m&^1 | b2u32(lv != 0))
 }
 
 // transformLuma4 对一个 4x4 亮度块做残差、正变换与量化，结果留在 e.levels
@@ -981,30 +1313,27 @@ func (e *encoder) transformLuma16(bx, by int) {
 // and the AC stay in the block, no Y2 is involved.
 func (e *encoder) transformLuma4(n, x, y int) {
 	d := &e.d
-	q := d.q[d.segment]
+	qz := &e.qz[d.segment]
+	e.transformBlock4(n, d.y, e.srcY, x, y, &qz.y1[0], &qz.y1[1])
+}
+
+// transformBlock4 完成一个 4x4 块的残差、正变换与量化：有融合内核时一次调用
+// 做完，没有时依次走三步；两条路径的系数、非零位图与 lastNZ 逐位一致。
+//
+// transformBlock4 runs the residual, the forward transform and the
+// quantization of one 4x4 block: the fused kernel does it in one call when
+// available, otherwise the three steps run in turn; both paths produce the
+// same coefficients, nonzero bitmap and lastNZ bit for bit.
+func (e *encoder) transformBlock4(n int, pred, src *plane, x, y int, dcQ, acQ *quantizer) {
+	out := (*[16]int32)(e.levels[16*n : 16*n+16])
+	if mask, ok := residualFdctQuantize4(pred, src, x, y, out, dcQ, acQ); ok {
+		e.lastNZ[n] = lastNZFromMask(mask)
+		return
+	}
 	var blk [16]int32
-	e.residual(d.y, e.srcY, x, y, &blk)
+	residualBlock(pred, src, x, y, &blk)
 	fdct4x4(&blk)
-	dcq, acq := int32(q.y1[0]), int32(q.y1[1])
-	base := 16 * n
-	last := 0
-	if lv := quantize(blk[0], dcq, quantBias(dcq)); lv != 0 {
-		e.levels[base] = lv
-		last = int(zigzagPos[0]) + 1
-	} else {
-		e.levels[base] = 0
-	}
-	acBias := quantBias(acq)
-	for z := 1; z < 16; z++ {
-		lv := quantize(blk[z], acq, acBias)
-		e.levels[base+z] = lv
-		if lv != 0 {
-			if p := int(zigzagPos[z]) + 1; p > last {
-				last = p
-			}
-		}
-	}
-	e.lastNZ[base/16] = uint8(last)
+	e.quantBlock(&blk, 16*n, dcQ, acQ)
 }
 
 // transformChroma 对色度做残差、正变换与量化：Cb 的四个块在前，Cr 的四个块
@@ -1015,51 +1344,41 @@ func (e *encoder) transformLuma4(n, x, y int) {
 // blocks, and every coefficient is coded.
 func (e *encoder) transformChroma(cx, cy int) {
 	d := &e.d
-	q := d.q[d.segment]
-	dcq, acq := int32(q.uv[0]), int32(q.uv[1])
-	dcBias, acBias := quantBias(dcq), quantBias(acq)
+	uv := &e.qz[d.segment].uv
 	for c := 0; c < 4; c++ {
 		x, y := cx+(c%2)*4, cy+(c/2)*4
-		var blk [16]int32
-		e.residual(d.cb, e.srcCb, x, y, &blk)
-		fdct4x4(&blk)
-		e.quantBlock(&blk, 256+16*c, dcq, dcBias, acq, acBias)
-		e.residual(d.cr, e.srcCr, x, y, &blk)
-		fdct4x4(&blk)
-		e.quantBlock(&blk, 320+16*c, dcq, dcBias, acq, acBias)
+		e.transformBlock4(16+c, d.cb, e.srcCb, x, y, &uv[0], &uv[1])
+		e.transformBlock4(20+c, d.cr, e.srcCr, x, y, &uv[0], &uv[1])
 	}
 }
 
 // quantBlock 把变换后的 4x4 系数量化进 e.levels 的第 base 个位置，同时记下
 // 最后一个非零系数的扫描位置，省掉写出 token 时再扫一遍十六个位置。
+// DC 用 dcQ，其余十五个系数用 acQ。
 //
 // quantBlock quantizes the transformed 4x4 coefficients into e.levels at base
 // and records where the last non-zero coefficient sits in scan order, which
-// saves the token writer a sixteen position scan.
-func (e *encoder) quantBlock(blk *[16]int32, base int, dcq, dcBias, acq, acBias int32) {
-	last := 0
-	if lv := quantize(blk[0], dcq, dcBias); lv != 0 {
-		e.levels[base] = lv
-		last = int(zigzagPos[0]) + 1
-	} else {
-		e.levels[base] = 0
-	}
-	for z := 1; z < 16; z++ {
-		lv := quantize(blk[z], acq, acBias)
-		e.levels[base+z] = lv
-		if lv != 0 {
-			if p := int(zigzagPos[z]) + 1; p > last {
-				last = p
-			}
-		}
-	}
-	e.lastNZ[base/16] = uint8(last)
+// saves the token writer a sixteen position scan. The DC uses dcQ and the
+// other fifteen coefficients use acQ.
+func (e *encoder) quantBlock(blk *[16]int32, base int, dcQ, acQ *quantizer) {
+	out := (*[16]int32)(e.levels[base : base+16])
+	m := quantize16(blk, out, acQ)
+	lv := dcQ.level(blk[0])
+	out[0] = lv
+	e.lastNZ[base/16] = lastNZFromMask(m&^1 | b2u32(lv != 0))
 }
 
 // residual 取预测平面与源平面之差。
 //
 // residual takes the difference between the prediction and the source plane.
 func (e *encoder) residual(pred, src *plane, x, y int, out *[16]int32) {
+	residualBlock(pred, src, x, y, out)
+}
+
+// residualBlockScalar 是残差计算的标量参考实现。
+//
+// residualBlockScalar is the scalar reference implementation of the residual.
+func residualBlockScalar(pred, src *plane, x, y int, out *[16]int32) {
 	pr := pred.at(x, y)
 	sr := src.at(x, y)
 	for j := 0; j < 4; j++ {
@@ -1071,132 +1390,113 @@ func (e *encoder) residual(pred, src *plane, x, y int, out *[16]int32) {
 	}
 }
 
-// loadCoeffsLuma16 把 Y2 与亮度块的系数反量化进解码器的系数缓冲，Y2 走逆 WHT
-// 分散到 16 个亮度块。
+// loadAndMaskLuma4 反量化第 n 个 4x4 亮度块，并同步更新它的 DC 与 AC
+// 非零掩码。原来这两个动作各扫一遍十六个系数，合并后一次遍历完成。
 //
-// loadCoeffsLuma16 dequantizes the Y2 and luma levels into the decoder's
-// coefficient buffer; the Y2 block goes through the inverse Walsh-Hadamard
-// transform, which scatters the DC values into the sixteen luma blocks.
-func (e *encoder) loadCoeffsLuma16() {
+// loadAndMaskLuma4 dequantises the n-th 4x4 luma block and updates its DC and
+// AC non-zero masks along the way. The two steps used to scan the sixteen
+// coefficients separately; now one pass does both.
+func (e *encoder) loadAndMaskLuma4(n int) {
 	d := &e.d
 	q := d.q[d.segment]
-	for i := 0; i < 16; i++ {
-		qq := q.y2[1]
-		if i == 0 {
-			qq = q.y2[0]
-		}
-		d.coeff[384+i] = int16(e.levels[384+i] * int32(qq))
+	q0, q1 := int32(q.y1[0]), int32(q.y1[1])
+	levels := e.levels[16*n : 16*n+16]
+	coeff := d.coeff[16*n : 16*n+16]
+	dc := int16(levels[0] * q0)
+	coeff[0] = dc
+	ac := uint32(0)
+	for z := 1; z < 16; z++ {
+		v := int16(levels[z] * q1)
+		coeff[z] = v
+		ac |= b2u32(v != 0)
+	}
+	bit := uint32(1) << uint(n)
+	d.nzDCMask &^= bit
+	d.nzACMask &^= bit
+	if dc != 0 {
+		d.nzDCMask |= bit
+	}
+	if ac != 0 {
+		d.nzACMask |= bit
+	}
+}
+
+// loadAndMaskLuma16 反量化 Y2 与十六个亮度块，并更新它们的 DC/AC 非零掩码。
+// Y2 先乘量化因子再过逆 WHT，把 DC 分散写进十六个块的 coeff[16*n]。
+//
+// loadAndMaskLuma16 dequantises the Y2 block and the sixteen luma blocks and
+// updates their DC/AC non-zero masks. The Y2 block is scaled and passed
+// through the inverse WHT to scatter the DC values into coeff[16*n].
+func (e *encoder) loadAndMaskLuma16() {
+	d := &e.d
+	q := d.q[d.segment]
+	y2dc, y2ac := int32(q.y2[0]), int32(q.y2[1])
+	d.coeff[384] = int16(e.levels[384] * y2dc)
+	for i := 1; i < 16; i++ {
+		d.coeff[384+i] = int16(e.levels[384+i] * y2ac)
 	}
 	d.inverseWHT()
-	for n := 0; n < 16; n++ {
-		for z := 1; z < 16; z++ {
-			d.coeff[16*n+z] = int16(e.levels[16*n+z] * int32(q.y1[1]))
-		}
-	}
-}
-
-// loadCoeffsLuma4 把第 n 个 4x4 亮度块的系数反量化进解码器的系数缓冲。
-//
-// loadCoeffsLuma4 dequantizes the levels of the n-th 4x4 luma block into the
-// decoder's coefficient buffer.
-func (e *encoder) loadCoeffsLuma4(n int) {
-	d := &e.d
-	q := d.q[d.segment]
-	for z := 0; z < 16; z++ {
-		qq := q.y1[1]
-		if z == 0 {
-			qq = q.y1[0]
-		}
-		d.coeff[16*n+z] = int16(e.levels[16*n+z] * int32(qq))
-	}
-}
-
-// loadCoeffsChroma 把色度系数反量化进解码器的系数缓冲。
-//
-// loadCoeffsChroma dequantizes the chroma levels into the decoder's coefficient
-// buffer.
-func (e *encoder) loadCoeffsChroma() {
-	d := &e.d
-	q := d.q[d.segment]
-	for c := 0; c < 4; c++ {
-		for z := 0; z < 16; z++ {
-			qq := q.uv[1]
-			if z == 0 {
-				qq = q.uv[0]
-			}
-			d.coeff[256+16*c+z] = int16(e.levels[256+16*c+z] * int32(qq))
-			d.coeff[320+16*c+z] = int16(e.levels[320+16*c+z] * int32(qq))
-		}
-	}
-}
-
-// setMasksLuma16 算出 16 个亮度块的 DC 与 AC 非零掩码。
-//
-// setMasksLuma16 derives the DC and AC non-zero masks of the sixteen luma
-// blocks.
-func (e *encoder) setMasksLuma16() {
-	d := &e.d
+	y1ac := int32(q.y1[1])
 	var dcMask, acMask uint32
 	for n := 0; n < 16; n++ {
-		if d.coeff[16*n] != 0 {
+		block := d.coeff[16*n : 16*n+16]
+		if block[0] != 0 {
 			dcMask |= 1 << uint(n)
 		}
+		var ac uint32
+		base := 16 * n
 		for z := 1; z < 16; z++ {
-			if d.coeff[16*n+z] != 0 {
-				acMask |= 1 << uint(n)
-				break
-			}
+			v := int16(e.levels[base+z] * y1ac)
+			block[z] = v
+			ac |= b2u32(v != 0)
+		}
+		if ac != 0 {
+			acMask |= 1 << uint(n)
 		}
 	}
 	d.nzDCMask = (d.nzDCMask &^ 0xffff) | dcMask
 	d.nzACMask = (d.nzACMask &^ 0xffff) | acMask
 }
 
-// setMasksLuma4 算出第 n 个 4x4 亮度块的非零掩码。
+// loadAndMaskChroma 反量化八个色度块并更新它们的 DC/AC 非零掩码。块按基址
+// 连续排列：256..304 是 Cb 的四个块，320..368 是 Cr 的四个块；掩码位等于
+// 基址除以十六（16..23）。
 //
-// setMasksLuma4 derives the non-zero masks of the n-th 4x4 luma block.
-func (e *encoder) setMasksLuma4(n int) {
+// loadAndMaskChroma dequantises the eight chroma blocks and updates their
+// DC/AC non-zero masks. The blocks are laid out contiguously: 256..304 are the
+// four Cb blocks and 320..368 the four Cr blocks; the mask bit is the
+// coefficient base divided by sixteen (bits 16..23).
+func (e *encoder) loadAndMaskChroma() {
 	d := &e.d
-	bit := uint32(1) << uint(n)
-	dcMask, acMask := d.nzDCMask&^bit, d.nzACMask&^bit
-	if d.coeff[16*n] != 0 {
-		dcMask |= bit
-	}
-	for z := 1; z < 16; z++ {
-		if d.coeff[16*n+z] != 0 {
-			acMask |= bit
-			break
-		}
-	}
-	d.nzDCMask, d.nzACMask = dcMask, acMask
-}
-
-// setMasksChroma 算出八个色度块的非零掩码。
-//
-// setMasksChroma derives the non-zero masks of the eight chroma blocks.
-func (e *encoder) setMasksChroma() {
-	d := &e.d
+	q := d.q[d.segment]
+	uvdc, uvac := int32(q.uv[0]), int32(q.uv[1])
 	var dcMask, acMask uint32
-	for c := 0; c < 4; c++ {
-		if d.coeff[256+16*c] != 0 {
-			dcMask |= 1 << uint(16+c)
-		}
-		if d.coeff[320+16*c] != 0 {
-			dcMask |= 1 << uint(20+c)
-		}
+	for base := 256; base < 384; base += 16 {
+		block := d.coeff[base : base+16]
+		dc := int16(e.levels[base] * uvdc)
+		block[0] = dc
+		ac := uint32(0)
 		for z := 1; z < 16; z++ {
-			if d.coeff[256+16*c+z] != 0 {
-				acMask |= 1 << uint(16+c)
-				break
-			}
+			v := int16(e.levels[base+z] * uvac)
+			block[z] = v
+			ac |= b2u32(v != 0)
 		}
-		for z := 1; z < 16; z++ {
-			if d.coeff[320+16*c+z] != 0 {
-				acMask |= 1 << uint(20+c)
-				break
-			}
+		bit := uint32(1) << uint(base>>4)
+		if dc != 0 {
+			dcMask |= bit
+		}
+		if ac != 0 {
+			acMask |= bit
 		}
 	}
+	// 掩码更新沿用既有语义：清掉 0x0f0000（Cb 的 16..19 位）再 OR 入新掩码，
+	// Cr 的 20..23 位因此按 OR 累积。改动它会改变色度候选的判定与重建结果，
+	// 为了码流逐字节不变暂时原样保留。
+	//
+	// The mask update keeps the existing semantics: clear 0x0f0000 (Cb bits
+	// 16..19) and OR the new mask in, so the Cr bits 20..23 accumulate by OR.
+	// Changing that would alter chroma candidate decisions and reconstruction,
+	// so it is left as is to keep the stream byte identical.
 	d.nzDCMask = (d.nzDCMask &^ 0x0f0000) | dcMask
 	d.nzACMask = (d.nzACMask &^ 0x0f0000) | acMask
 }
@@ -1272,6 +1572,29 @@ func (e *encoder) writeTokensChroma(mbx int) {
 	d.upMB[mbx].nzMask = (d.upMB[mbx].nzMask & 0x0f) | uint8(packMask(unz, 4))
 }
 
+// tokenRow 指向一个 (plane, band, ctx) 上的两行表：当前帧的 token 概率与
+// 第一遍统计用的计数。节点索引直接落在行上，不再每个 token 重算四维偏移并
+// 做四次边界检查。
+//
+// tokenRow points at the two table rows for one (plane, band, ctx): the
+// current frame's token probabilities and the first pass counters. Node
+// indices land directly on the rows, so no token recomputes a four dimensional
+// offset or pays its bounds checks.
+type tokenRow struct {
+	prob  *[nProb]uint8
+	count *[nProb][2]uint32
+}
+
+// tokenRowAt 取出给定 (plane, band, ctx) 的行指针。
+//
+// tokenRowAt fetches the row pointers for a given (plane, band, ctx).
+func (e *encoder) tokenRowAt(plane, band, ctx int) tokenRow {
+	return tokenRow{
+		prob:  &e.d.tokenProb[plane][band][ctx],
+		count: &e.counts[plane][band][ctx],
+	}
+}
+
 // writeBlock4 写出一个 4x4 块的系数 token，返回该块是否有非零系数。skipDC
 // 为真时跳过 DC（Y16 宏块的亮度块，DC 已由 Y2 承载）。
 //
@@ -1279,20 +1602,39 @@ func (e *encoder) writeTokensChroma(mbx int) {
 // it has a non-zero coefficient. With skipDC the DC is skipped, as for the luma
 // blocks of a Y16 macroblock whose DC lives in the Y2 block.
 func (e *encoder) writeBlock4(plane, ctx int, skipDC bool, base int) uint8 {
-	// 模式搜索的估算走专用路径：同样的 token 树，但只累加比特数。把它和
-	// 真正的写出分开，估算循环里就不用每个 token 都判断一次估算标志、
-	// 取一次 sink 指针。
+	// 模式搜索的估算走专用路径：同样的 token 树，但只累加比特数。第一遍
+	// 统计走只记计数、不写比特的版本，第二遍真正写出走直接送算术编码器的
+	// 版本；三种状态各自一条专用路径，循环里不用每个 token 再判断标志。
 	// The mode search estimates through a dedicated path: the same token tree,
-	// but only the bit count is accumulated. Splitting it from the real write
-	// keeps the estimation loop free of a flag test and a sink fetch per token.
+	// but only the bit count is accumulated. The first pass tallies through a
+	// counters-only version and the second pass emits straight into the
+	// arithmetic coder; each of the three states has its own path, so the loop
+	// tests no flag per token.
 	if e.estimating {
 		return e.estimateBlock4(plane, ctx, skipDC, base)
 	}
+	if e.collect {
+		return e.writeBlock4Collect(plane, ctx, skipDC, base)
+	}
+	return e.writeBlock4Emit(plane, ctx, skipDC, base)
+}
+
+// writeBlock4Collect 是第一遍统计的专用版本：只累加各概率条目上的 0/1 计数，
+// 不写出任何比特（第一遍 tok.dry 为真，直接调 putBit 的固定概率比特也都不
+// 产生输出，所以这里整段略过）。token 树与 writeBlock4 逐句相同。
+//
+// writeBlock4Collect is the first-pass tally version: it only counts the zero
+// and one decisions at every probability entry and emits nothing (the first
+// pass has tok.dry set, so even the fixed-probability bits sent straight to
+// putBit produce no output and are skipped here). The token tree is statement
+// for statement the same as writeBlock4.
+func (e *encoder) writeBlock4Collect(plane, ctx int, skipDC bool, base int) uint8 {
 	n := 0
 	if skipDC {
 		n = 1
 	}
 	pBand, pCtx := int(coeffBands[n]), ctx
+	row := e.tokenRowAt(plane, pBand, pCtx)
 
 	// 最后一个非零系数的扫描位置由量化时记好，这里只做下限修正：跳过 DC 时
 	// 至少要越过第一个位置。
@@ -1304,20 +1646,21 @@ func (e *encoder) writeBlock4(plane, ctx int, skipDC bool, base int) uint8 {
 		last = n
 	}
 	if last == n {
-		e.putToken(plane, pBand, pCtx, 0, false)
+		row.count[0][btou(false)]++
 		return 0
 	}
-	e.putToken(plane, pBand, pCtx, 0, true)
+	row.count[0][btou(true)]++
 
 	for n < 16 {
 		n++
 		v := e.levels[base+int(zigzag[n-1])]
 		if v == 0 {
-			e.putToken(plane, pBand, pCtx, 1, false)
+			row.count[1][btou(false)]++
 			pBand, pCtx = int(coeffBands[n]), 0
+			row = e.tokenRowAt(plane, pBand, pCtx)
 			continue
 		}
-		e.putToken(plane, pBand, pCtx, 1, true)
+		row.count[1][btou(true)]++
 		mag := v
 		if mag < 0 {
 			mag = -mag
@@ -1325,106 +1668,269 @@ func (e *encoder) writeBlock4(plane, ctx int, skipDC bool, base int) uint8 {
 		ctx2 := 2
 		switch {
 		case mag == 1:
-			e.putToken(plane, pBand, pCtx, 2, false)
+			row.count[2][btou(false)]++
 			ctx2 = 1
 		case mag == 2:
-			e.putToken(plane, pBand, pCtx, 2, true)
-			e.putToken(plane, pBand, pCtx, 3, false)
-			e.putToken(plane, pBand, pCtx, 4, false)
+			row.count[2][btou(true)]++
+			row.count[3][btou(false)]++
+			row.count[4][btou(false)]++
 		case mag <= 4:
-			e.putToken(plane, pBand, pCtx, 2, true)
-			e.putToken(plane, pBand, pCtx, 3, false)
-			e.putToken(plane, pBand, pCtx, 4, true)
-			e.putToken(plane, pBand, pCtx, 5, mag-3 == 1)
+			row.count[2][btou(true)]++
+			row.count[3][btou(false)]++
+			row.count[4][btou(true)]++
+			row.count[5][btou(mag-3 == 1)]++
 		case mag <= 6:
-			e.putToken(plane, pBand, pCtx, 2, true)
-			e.putToken(plane, pBand, pCtx, 3, true)
-			e.putToken(plane, pBand, pCtx, 6, false)
-			e.putToken(plane, pBand, pCtx, 7, false)
-			e.sink().putBit(159, mag-5 == 1)
+			row.count[2][btou(true)]++
+			row.count[3][btou(true)]++
+			row.count[6][btou(false)]++
+			row.count[7][btou(false)]++
 		case mag <= 10:
-			e.putToken(plane, pBand, pCtx, 2, true)
-			e.putToken(plane, pBand, pCtx, 3, true)
-			e.putToken(plane, pBand, pCtx, 6, false)
-			e.putToken(plane, pBand, pCtx, 7, true)
-			e.sink().putBit(165, (mag-7)>>1 == 1)
-			e.sink().putBit(145, (mag-7)&1 == 1)
+			row.count[2][btou(true)]++
+			row.count[3][btou(true)]++
+			row.count[6][btou(false)]++
+			row.count[7][btou(true)]++
 		default:
-			cat, baseMag, nbits := 0, int32(11), 3
-			switch {
-			case mag <= 18:
-			case mag <= 34:
-				cat, baseMag, nbits = 1, 19, 4
-			case mag <= 66:
-				cat, baseMag, nbits = 2, 35, 5
-			default:
-				cat, baseMag, nbits = 3, 67, 11
-			}
-			e.putToken(plane, pBand, pCtx, 2, true)
-			e.putToken(plane, pBand, pCtx, 3, true)
-			e.putToken(plane, pBand, pCtx, 6, true)
+			cat, baseMag, nbits := tokenCategory(mag)
+			row.count[2][btou(true)]++
+			row.count[3][btou(true)]++
+			row.count[6][btou(true)]++
 			b1 := cat >> 1
-			e.putToken(plane, pBand, pCtx, 8, b1 == 1)
-			e.putToken(plane, pBand, pCtx, 9+b1, cat&1 == 1)
+			row.count[8][btou(b1 == 1)]++
+			row.count[9+b1][btou(cat&1 == 1)]++
 			extra := uint32(mag - baseMag)
 			for i := 0; i < nbits; i++ {
-				e.sink().putBit(cat3456[cat][i], extra>>uint(nbits-1-i)&1 != 0)
+				_ = extra
 			}
 		}
 		pBand, pCtx = int(coeffBands[n]), ctx2
-		e.sink().putBit(uniformProb, v < 0)
+		row = e.tokenRowAt(plane, pBand, pCtx)
 
 		if n == 16 {
 			break
 		}
 		more := n < last
-		e.putToken(plane, pBand, pCtx, 0, more)
+		row.count[0][btou(more)]++
 		if !more {
 			break
 		}
 	}
 	return 1
+
 }
 
-// costBit 返回以概率 prob 编码一个判决所需的比特数。
+// writeBlock4Emit 是第二遍写码流的专用版本：每个 token 直接送进算术编码器，
+// 不再经过 putToken 的统计/试运行判断。token 树与 writeBlock4 逐句相同。
 //
-// costBit returns the bits needed to code one decision at probability prob.
-func costBit(prob uint8, bit bool) float64 {
-	if bit {
-		return bitCostTable[1][prob]
-	}
-	return bitCostTable[0][prob]
-}
-
-// estimateBlock4 是 writeBlock4 的估算版本：走同一棵 token 树，只把比特数
-// 累加到局部变量。模式搜索对每个候选块调用一次，约占编码时间的三成，所以
-// 这里刻意重复了 token 树的代码——把估算标志的判断、sink 指针的取用和结构体
-// 字段的读写都挪到循环外。
-//
-// 累加结果加进 e.cost.costBits，调用方按原有约定在调用前清零。
-//
-// estimateBlock4 is the estimation counterpart of writeBlock4: the same token
-// tree with the bit count accumulated in a local. The mode search calls it once
-// per candidate block, about a third of the encode time, so the token tree is
-// deliberately duplicated here to hoist the estimation flag test, the sink
-// fetch and the struct field traffic out of the loop.
-//
-// The total is added to e.cost.costBits; callers clear it beforehand as before.
-func (e *encoder) estimateBlock4(plane, ctx int, skipDC bool, base int) uint8 {
+// writeBlock4Emit is the second-pass emit version: every token goes straight
+// into the arithmetic coder without the tally / dry-run checks of putToken. The
+// token tree is statement for statement the same as writeBlock4.
+func (e *encoder) writeBlock4Emit(plane, ctx int, skipDC bool, base int) uint8 {
+	tok := &e.tok
 	n := 0
 	if skipDC {
 		n = 1
 	}
 	pBand, pCtx := int(coeffBands[n]), ctx
+	row := e.tokenRowAt(plane, pBand, pCtx)
+
+	// 最后一个非零系数的扫描位置由量化时记好，这里只做下限修正：跳过 DC 时
+	// 至少要越过第一个位置。
+	// The scan position of the last non-zero coefficient was recorded during
+	// quantisation; only the lower bound is fixed up here, since skipping the
+	// DC has to step past the first position.
+	last := int(e.lastNZ[base/16])
+	if last < n {
+		last = n
+	}
+	if last == n {
+		tok.putBit(row.prob[0], false)
+		return 0
+	}
+	tok.putBit(row.prob[0], true)
+
+	for n < 16 {
+		n++
+		v := e.levels[base+int(zigzag[n-1])]
+		if v == 0 {
+			tok.putBit(row.prob[1], false)
+			pBand, pCtx = int(coeffBands[n]), 0
+			row = e.tokenRowAt(plane, pBand, pCtx)
+			continue
+		}
+		tok.putBit(row.prob[1], true)
+		mag := v
+		if mag < 0 {
+			mag = -mag
+		}
+		ctx2 := 2
+		switch {
+		case mag == 1:
+			tok.putBit(row.prob[2], false)
+			ctx2 = 1
+		case mag == 2:
+			tok.putBit(row.prob[2], true)
+			tok.putBit(row.prob[3], false)
+			tok.putBit(row.prob[4], false)
+		case mag <= 4:
+			tok.putBit(row.prob[2], true)
+			tok.putBit(row.prob[3], false)
+			tok.putBit(row.prob[4], true)
+			tok.putBit(row.prob[5], mag-3 == 1)
+		case mag <= 6:
+			tok.putBit(row.prob[2], true)
+			tok.putBit(row.prob[3], true)
+			tok.putBit(row.prob[6], false)
+			tok.putBit(row.prob[7], false)
+			tok.putBit(159, mag-5 == 1)
+		case mag <= 10:
+			tok.putBit(row.prob[2], true)
+			tok.putBit(row.prob[3], true)
+			tok.putBit(row.prob[6], false)
+			tok.putBit(row.prob[7], true)
+			tok.putBit(165, (mag-7)>>1 == 1)
+			tok.putBit(145, (mag-7)&1 == 1)
+		default:
+			cat, baseMag, nbits := tokenCategory(mag)
+			tok.putBit(row.prob[2], true)
+			tok.putBit(row.prob[3], true)
+			tok.putBit(row.prob[6], true)
+			b1 := cat >> 1
+			tok.putBit(row.prob[8], b1 == 1)
+			tok.putBit(row.prob[9+b1], cat&1 == 1)
+			extra := uint32(mag - baseMag)
+			for i := 0; i < nbits; i++ {
+				tok.putBit(cat3456[cat][i], extra>>uint(nbits-1-i)&1 != 0)
+			}
+		}
+		pBand, pCtx = int(coeffBands[n]), ctx2
+		row = e.tokenRowAt(plane, pBand, pCtx)
+		tok.putBit(uniformProb, v < 0)
+
+		if n == 16 {
+			break
+		}
+		more := n < last
+		tok.putBit(row.prob[0], more)
+		if !more {
+			break
+		}
+	}
+	return 1
+
+}
+
+// costBit 返回以概率 prob 编码一个判决所需的比特数。bitCostFlat 把 prob 的
+// 零/一代价放在两段相邻区间里，按比特位选择段偏移，省掉分支。
+//
+// costBit returns the bits needed to code one decision at probability prob.
+// bitCostFlat stores the zero and one costs in two adjacent spans selected by
+// the decision bit, so no branch is needed.
+func costBit(prob uint8, bit bool) float64 {
+	hi := 0
+	if bit {
+		hi = 256
+	}
+	return bitCostFlat[hi+int(prob)]
+}
+
+// tokenBitCost 返回 tokenCostTable 的一行在给定判决下的节点代价。
+//
+// tokenBitCost returns the node cost of one tokenCostTable row for a decision.
+func tokenBitCost(row *[2][nProb]float64, node int, one bool) float64 {
+	if one {
+		return row[1][node]
+	}
+	return row[0][node]
+}
+
+// 估算用的系数代价表：estimateBlock4 每个候选块都要走一遍，把「在当前
+// (plane, band, ctx) 下写一个幅值 1..10 的非零系数」的整段 token 树代价
+// （含符号位）以及全零系数、续块位、结尾位的单项代价都预先算好，循环里每个
+// 系数只查一次表。表只有 96×11 个 float64，常驻 L1。
+//
+// 布局：平面 × 波段 × 上下文展平成 96 项，coefficient 代价再按幅值 11 项展开。
+//
+// The estimation cost tables: estimateBlock4 runs once per candidate block, so
+// the whole token-tree cost of a non-zero coefficient of magnitude 1..10 at a
+// given (plane, band, ctx) — sign bit included — as well as the single-term
+// costs of a zero coefficient, the continue bit and the end bit are
+// precomputed, leaving one table lookup per coefficient. The tables are only
+// 96x11 float64 and stay in L1.
+//
+// Layout: plane x band x context flattened to 96 entries, coefficient costs
+// expanded over 11 magnitudes.
+// 表按 2 的幂补齐（128 项、幅值 16 项），索引用掩码收窄后编译器能消掉边界
+// 检查；bandStep 预先把扫描位置的波段乘上上下文个数，循环里少一次乘法。
+//
+// The tables are padded to powers of two (128 entries, 16 magnitudes) so the
+// masked index lets the compiler drop bounds checks; bandStep pre-multiplies
+// each scan position's band by the context count, saving a multiply per step.
+var (
+	coeffCostTable [128][16]float64
+	zeroCostTable  [128]float64
+	moreCostTable  [128]float64
+	eobCostTable   [128]float64
+	bandStep       [17]int
+)
+
+// init 在 tokenCostTable 就绪后预计算估算用的系数代价表；Go 按文件顺序执行
+// 同包的 init，boolenc.go 排在 encode.go 之前。
+//
+// init builds the estimation cost tables once tokenCostTable is ready; Go runs
+// init functions in file order, and boolenc.go comes before encode.go.
+func init() {
+	sign := costBit(uniformProb, false) // 符号位等概率，恒为 1 bit / sign bit is equiprobable
+	for n := range bandStep {
+		bandStep[n] = int(coeffBands[n]) * nContext
+	}
+	for pl := 0; pl < nPlane; pl++ {
+		for b := 0; b < nBand; b++ {
+			for c := 0; c < nContext; c++ {
+				idx := pl*nBand*nContext + b*nContext + c
+				p := &tokenCostTable[pl][b][c]
+				zeroCostTable[idx] = p[0][1]
+				moreCostTable[idx] = p[1][0]
+				eobCostTable[idx] = p[0][0]
+				// 逐幅值按原估算循环的加法顺序把整棵树的各项相加。
+				// Per magnitude, sum the tree terms in the order the old
+				// estimation loop added them.
+				coeffCostTable[idx][1] = p[1][1] + p[0][2] + sign
+				coeffCostTable[idx][2] = p[1][1] + p[1][2] + p[0][3] + p[0][4] + sign
+				coeffCostTable[idx][3] = p[1][1] + p[1][2] + p[0][3] + p[1][4] + tokenBitCost(p, 5, false) + sign
+				coeffCostTable[idx][4] = p[1][1] + p[1][2] + p[0][3] + p[1][4] + tokenBitCost(p, 5, true) + sign
+				coeffCostTable[idx][5] = p[1][1] + p[1][2] + p[1][3] + p[0][6] + p[0][7] + costBit(159, false) + sign
+				coeffCostTable[idx][6] = p[1][1] + p[1][2] + p[1][3] + p[0][6] + p[0][7] + costBit(159, true) + sign
+				coeffCostTable[idx][7] = p[1][1] + p[1][2] + p[1][3] + p[0][6] + p[1][7] + costBit(165, false) + costBit(145, false) + sign
+				coeffCostTable[idx][8] = p[1][1] + p[1][2] + p[1][3] + p[0][6] + p[1][7] + costBit(165, false) + costBit(145, true) + sign
+				coeffCostTable[idx][9] = p[1][1] + p[1][2] + p[1][3] + p[0][6] + p[1][7] + costBit(165, true) + costBit(145, false) + sign
+				coeffCostTable[idx][10] = p[1][1] + p[1][2] + p[1][3] + p[0][6] + p[1][7] + costBit(165, true) + costBit(145, true) + sign
+			}
+		}
+	}
+}
+
+// estimateBlock4 是 writeBlock4 的估算版本：走同一棵 token 树，只累加比特
+// 数。每个候选块都要调用一次，模式搜索的大部分时间花在这里，所以这里刻意
+// 重复了 token 树的代码，并把概率表换成预计算好的 float64 代价表；幅值 1..10
+// 的系数整棵 token 树合并成一次查表，更大的幅值走原来的逐项路径。
+//
+// estimateBlock4 is the estimation twin of writeBlock4: the same token tree,
+// but it only accumulates bits. Every candidate block calls it once and most
+// of the mode search time is spent here, so the token tree is deliberately
+// duplicated and the probability table is replaced by the precomputed float64
+// cost table; magnitudes 1..10 collapse the whole token tree into one lookup and
+// larger magnitudes take the original term-by-term path.
+func (e *encoder) estimateBlock4(plane, ctx int, skipDC bool, base int) uint8 {
+	n := 0
+	if skipDC {
+		n = 1
+	}
+	row := plane * nBand * nContext
+	idx := row + bandStep[n] + ctx
 	bits := 0.0
-	// 概率表按 (plane, band, ctx) 取一次指针，循环里只做最后一维索引，
-	// 省掉每个 token 都要算的三层偏移。
-	// The probability table is fetched once per (plane, band, ctx) and the
-	// loop only indexes the last dimension, saving a three level offset
-	// computation per token.
-	p := &defaultTokenProb[plane][pBand][pCtx]
 
 	// 最后一个非零系数的扫描位置由量化时记好，这里只做下限修正。
+	//
 	// The scan position of the last non-zero coefficient was recorded during
 	// quantisation; only the lower bound is fixed up here.
 	last := int(e.lastNZ[base/16])
@@ -1432,84 +1938,54 @@ func (e *encoder) estimateBlock4(plane, ctx int, skipDC bool, base int) uint8 {
 		last = n
 	}
 	if last == n {
-		e.cost.costBits += costBit(p[0], false)
+		e.cost.costBits += eobCostTable[idx&127]
 		return 0
 	}
-	bits += costBit(p[0], true)
+	bits += moreCostTable[idx&127]
 
 	for n < 16 {
 		n++
 		v := e.levels[base+int(zigzag[n-1])]
 		if v == 0 {
-			bits += costBit(p[1], false)
-			pBand, pCtx = int(coeffBands[n]), 0
-			p = &defaultTokenProb[plane][pBand][pCtx]
+			bits += zeroCostTable[idx&127]
+			idx = row + bandStep[n]
 			continue
 		}
-		bits += costBit(p[1], true)
 		mag := v
 		if mag < 0 {
 			mag = -mag
 		}
 		ctx2 := 2
-		switch {
-		case mag == 1:
-			bits += costBit(p[2], false)
-			ctx2 = 1
-		case mag == 2:
-			bits += costBit(p[2], true)
-			bits += costBit(p[3], false)
-			bits += costBit(p[4], false)
-		case mag <= 4:
-			bits += costBit(p[2], true)
-			bits += costBit(p[3], false)
-			bits += costBit(p[4], true)
-			bits += costBit(p[5], mag-3 == 1)
-		case mag <= 6:
-			bits += costBit(p[2], true)
-			bits += costBit(p[3], true)
-			bits += costBit(p[6], false)
-			bits += costBit(p[7], false)
-			bits += costBit(159, mag-5 == 1)
-		case mag <= 10:
-			bits += costBit(p[2], true)
-			bits += costBit(p[3], true)
-			bits += costBit(p[6], false)
-			bits += costBit(p[7], true)
-			bits += costBit(165, (mag-7)>>1 == 1)
-			bits += costBit(145, (mag-7)&1 == 1)
-		default:
-			cat, baseMag, nbits := 0, int32(11), 3
-			switch {
-			case mag <= 18:
-			case mag <= 34:
-				cat, baseMag, nbits = 1, 19, 4
-			case mag <= 66:
-				cat, baseMag, nbits = 2, 35, 5
-			default:
-				cat, baseMag, nbits = 3, 67, 11
+		if mag <= 10 {
+			bits += coeffCostTable[idx&127][mag&15]
+			if mag == 1 {
+				ctx2 = 1
 			}
-			bits += costBit(p[2], true)
-			bits += costBit(p[3], true)
-			bits += costBit(p[6], true)
+		} else {
+			p := &tokenCostTable[plane][(idx-row)/nContext][(idx-row)%nContext]
+			bits += p[1][1]
+			cat, baseMag, nbits := tokenCategory(mag)
+			bits += p[1][2]
+			bits += p[1][3]
+			bits += p[1][6]
 			b1 := cat >> 1
-			bits += costBit(p[8], b1 == 1)
-			bits += costBit(p[9+b1], cat&1 == 1)
+			bits += tokenBitCost(p, 8, b1 == 1)
+			bits += tokenBitCost(p, 9+b1, cat&1 == 1)
 			extra := uint32(mag - baseMag)
 			for i := 0; i < nbits; i++ {
 				bits += costBit(cat3456[cat][i], extra>>uint(nbits-1-i)&1 != 0)
 			}
+			bits += costBit(uniformProb, v < 0)
 		}
-		pBand, pCtx = int(coeffBands[n]), ctx2
-		p = &defaultTokenProb[plane][pBand][pCtx]
-		bits += costBit(uniformProb, v < 0)
+		idx = row + bandStep[n] + ctx2
 
 		if n == 16 {
 			break
 		}
-		more := n < last
-		bits += costBit(p[0], more)
-		if !more {
+		if n < last {
+			bits += moreCostTable[idx&127]
+		} else {
+			bits += eobCostTable[idx&127]
 			break
 		}
 	}
@@ -1517,82 +1993,151 @@ func (e *encoder) estimateBlock4(plane, ctx int, skipDC bool, base int) uint8 {
 	return 1
 }
 
-// putToken 统计并写出一个 token 树节点的判决。概率取自当前帧的概率表，因此
-// 第二遍会自动用上调整后的值。
+// tokenCategory 返回大于 10 的幅值所在的类别、该类别的起始幅值与附加位数
+// （VP8 规范 13.2 节）。
 //
-// putToken tallies and emits one token tree decision. The probability comes from
-// the current frame's table, so the second pass picks up the adapted values.
-//
-// 估算码长时用规范里的默认概率表而不是本帧的表：两遍编码因此会选出同样的
-// 模式与系数，第一遍统计到的分布与第二遍写出的码流完全对应。
-//
-// The length estimate uses the default table from the specification rather than
-// the frame's own table, so both passes pick the same modes and coefficients
-// and the statistics of the first pass match the stream of the second.
-func (e *encoder) putToken(plane, band, ctx, node int, bit bool) {
-	if e.estimating {
-		prob := defaultTokenProb[plane][band][ctx][node]
-		if bit {
-			e.cost.costBits += bitCostTable[1][prob]
-		} else {
-			e.cost.costBits += bitCostTable[0][prob]
-		}
-		return
+// tokenCategory returns the category of a magnitude above 10, its base
+// magnitude and its number of extra bits (VP8 spec section 13.2).
+func tokenCategory(mag int32) (cat int, baseMag int32, nbits int) {
+	switch {
+	case mag <= 18:
+		return 0, 11, 3
+	case mag <= 34:
+		return 1, 19, 4
+	case mag <= 66:
+		return 2, 35, 5
+	default:
+		return 3, 67, 11
 	}
-	if e.collect {
-		var b int
-		if bit {
-			b = 1
-		}
-		e.counts[plane][band][ctx][node][b]++
-	}
-	e.tok.putBit(e.d.tokenProb[plane][band][ctx][node], bit)
 }
 
-// sink 返回当前写 token 的目标：正常编码时是真正的输出缓冲，估算时是只累计
-// 比特数的累加器。
+// quantizer 是一个反量化因子对应的量化器：因子 q、取整偏置与定点倒数
+// magic 在构造时算一次，之后每个系数量化只做一次乘法与移位，不再做除法。
+// 块内十六个系数共用同一个量化器，除法的次数从每系数一次降到每块一次。
 //
-// sink returns where the token bits go: the real output buffer while encoding
-// and the accumulator that only tallies the bits while estimating.
-func (e *encoder) sink() *boolEncoder {
-	if e.estimating {
-		return &e.cost
-	}
-	return &e.tok
+// quantizer holds the state of one dequantization factor: the factor q, the
+// rounding bias and the fixed point reciprocal magic, all computed once at
+// construction. Quantizing a coefficient then costs one multiply and a shift
+// instead of a division. The sixteen coefficients of a block share one
+// quantizer, so divisions drop from one per coefficient to one per block.
+type quantizer struct {
+	q, bias int32
+	magic   uint64
 }
 
-// quantize 把系数按反量化因子取整成电平值。bias 是取整偏置，由调用方按块
-// 预计算成 q*quantBiasNum/100——把它提出来是为了让每个系数只剩一次除法，
-// 而不是每系数都算一遍乘法和百分比除法。
+// newQuantizer 构造反量化因子 q 对应的量化器。q 为 0 时返回零值，level
+// 恒返回 0。
 //
-// quantize rounds a coefficient into a level using the dequantization factor.
-// bias is the rounding offset, precomputed per block by the caller as
-// q*quantBiasNum/100; hoisting it leaves one division per coefficient instead
-// of a multiply and a percentage division as well.
-func quantize(v, q, bias int32) int32 {
+// newQuantizer builds the quantizer for the dequantization factor q. A zero q
+// returns the zero value and level always returns 0.
+func newQuantizer(q int32) quantizer {
 	if q == 0 {
+		return quantizer{}
+	}
+	// magic = floor(2^44/q)+1：系数绝对值上限为 Y2 的 16*2040/2 = 16320，
+	// 加上 bias 后 n < 16320+0.4q，满足 n < 2^44/q，因此 (n*magic)>>44 与
+	// 截断除法逐值相等，且乘积不会溢出 uint64。
+	// magic = floor(2^44/q)+1: the coefficient magnitude is at most 16320
+	// (the Y2 Walsh-Hadamard of 16 DC values of 2040, halved) plus the bias,
+	// n < 16320+0.4q < 2^44/q, so (n*magic)>>44 equals the truncated
+	// division for every value and the product cannot overflow uint64.
+	return quantizer{q: q, bias: q * quantBiasNum / 100, magic: (1<<44)/uint64(q) + 1}
+}
+
+// quantSet 是一段的三个量化器，分别用于亮度 4x4、Y2 与色度。
+//
+// quantSet is the three quantizers of one segment for the luma 4x4, Y2 and
+// chroma blocks.
+type quantSet struct {
+	y1 [2]quantizer
+	y2 [2]quantizer
+	uv [2]quantizer
+}
+
+// quantize16Scalar 用同一个量化器量化十六个系数，是 AVX2 内核的标量对照。
+//
+// quantize16Scalar quantizes sixteen coefficients with one quantizer; it is
+// the scalar reference for the AVX2 kernel.
+func quantize16Scalar(blk *[16]int32, out *[16]int32, ac *quantizer) uint32 {
+	qz := *ac
+	var mask uint32
+	for z := 0; z < 16; z++ {
+		lv := qz.level(blk[z])
+		out[z] = lv
+		mask |= b2u32(lv != 0) << uint(z)
+	}
+	return mask
+}
+
+// zzLastLo/zzLastHi 把十六个系数的非零位图拆成低八位与高八位，分别查表
+// 得到该半区内非零系数在扫描顺序里的最大位置加一（没有非零时为 0）。
+//
+// zzLastLo/zzLastHi look up the low and high halves of the sixteen coefficient
+// nonzero bitmap and return one past the largest scan position of a non-zero
+// coefficient in that half (zero when there is none).
+var zzLastLo, zzLastHi = func() ([256]uint8, [256]uint8) {
+	var lo, hi [256]uint8
+	for m := 1; m < 256; m++ {
+		var bestLo, bestHi uint8
+		for b := 0; b < 8; b++ {
+			if m&(1<<b) == 0 {
+				continue
+			}
+			if v := zigzagPos[b] + 1; v > bestLo {
+				bestLo = v
+			}
+			if v := zigzagPos[b+8] + 1; v > bestHi {
+				bestHi = v
+			}
+		}
+		lo[m], hi[m] = bestLo, bestHi
+	}
+	return lo, hi
+}()
+
+// b2u32 把布尔值转成 0 或 1；写成条件返回是为了让编译器生成无分支的
+// 比较置位，而不是让调用方各自分支。
+func b2u32(b bool) uint32 {
+	if b {
+		return 1
+	}
+	return 0
+}
+
+// lastNZFromMask 由十六位非零位图返回最后一个非零系数的扫描位置加一
+// （全零为 0）：把位图拆成低八位与高八位各查一张 256 项表，合并时无需循环。
+//
+// lastNZFromMask turns a sixteen bit nonzero bitmap into one past the scan
+// position of the last non-zero coefficient (zero when all are zero): the low
+// and high bytes each index a 256 entry table, merged without a loop.
+func lastNZFromMask(m uint32) uint8 {
+	lo, hi := zzLastLo[m&0xff], zzLastHi[m>>8]
+	if hi > lo {
+		return hi
+	}
+	return lo
+}
+
+// level 把系数 v 量化成电平值。
+//
+// level quantizes the coefficient v into a level.
+func (qz quantizer) level(v int32) int32 {
+	if qz.q == 0 {
 		return 0
 	}
-	a := v
-	neg := a < 0
-	if neg {
-		a = -a
-	}
-	l := (a + bias) / q
+	// 符号位用算术右移取掩码，取绝对值与还原符号都不走分支：系数正负
+	// 几乎各半，分支预测失败一次就要十几个周期。
+	// The sign mask comes from an arithmetic shift, so taking the absolute
+	// value and restoring the sign are branchless: coefficients are about
+	// half positive and half negative, and one branch misprediction costs a
+	// dozen cycles or more.
+	sign := v >> 31
+	a := (v ^ sign) - sign
+	l := int32((uint64(a+qz.bias) * qz.magic) >> 44)
 	if l > maxCoeffLevel {
 		l = maxCoeffLevel
 	}
-	if neg {
-		return -l
-	}
-	return l
-}
-
-// quantBias 返回反量化因子 q 对应的取整偏置。
-//
-// quantBias returns the rounding offset for the dequantization factor q.
-func quantBias(q int32) int32 {
-	return q * quantBiasNum / 100
+	return (l ^ sign) - sign
 }
 
 // fdct4x4Scalar 是逆变换的正变换，就地完成：两趟蝶形后整体除以二，使常量残差

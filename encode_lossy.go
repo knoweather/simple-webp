@@ -242,28 +242,81 @@ func imageToYCbCr420(m image.Image) *image.YCbCr {
 	}
 
 	dst := image.NewYCbCr(image.Rect(0, 0, w, h), image.YCbCrSubsampleRatio420)
-	cw, ch := (w+1)/2, (h+1)/2
-	cbAcc := make([]int32, cw*ch)
-	crAcc := make([]int32, cw*ch)
-	cnt := make([]int32, cw*ch)
-
-	for y := 0; y < h; y++ {
-		for x := 0; x < w; x++ {
-			o := y*src.Stride + x*4
-			yy, cb, cr := rgbToYCbCrLimited(src.Pix[o], src.Pix[o+1], src.Pix[o+2])
-			dst.Y[y*dst.YStride+x] = yy
-			i := (y/2)*cw + x/2
-			cbAcc[i] += int32(cb)
-			crAcc[i] += int32(cr)
-			cnt[i]++
-		}
+	if ycbcr420TryAVX2(src, dst, w, h) {
+		return dst
 	}
-	for i := 0; i < cw*ch; i++ {
-		n := cnt[i]
-		dst.Cb[(i/cw)*dst.CStride+i%cw] = uint8((cbAcc[i] + n/2) / n)
-		dst.Cr[(i/cw)*dst.CStride+i%cw] = uint8((crAcc[i] + n/2) / n)
+	for y := 0; y < h; y += 2 {
+		ycbcr420ScalarRowPair(src, dst, 0, w, y)
 	}
 	return dst
+}
+
+// ycbcr420ScalarRowPair 把第 y 行与（存在时）第 y+1 行的 x∈[x0,x1) 像素
+// 转换成 YCbCr 4:2:0 并写进 dst；x0 必须是偶数。
+//
+// ycbcr420ScalarRowPair converts row y and, when present, row y+1 for
+// x in [x0, x1) into YCbCr 4:2:0 in dst; x0 must be even.
+func ycbcr420ScalarRowPair(src *image.NRGBA, dst *image.YCbCr, x0, x1, y int) {
+	w, h := dst.Rect.Dx(), dst.Rect.Dy()
+	pix := src.Pix
+	yOff := y * src.Stride
+	yOff2 := y * dst.YStride
+	yOffNext := yOff + src.Stride
+	yOffNext2 := yOff2 + dst.YStride
+	ci := (y / 2) * dst.CStride
+	hasNextRow := y+1 < h
+	for x := x0; x < x1; x += 2 {
+		o := yOff + x*4
+		y0, cb0, cr0 := rgbToYCbCrLimited(pix[o], pix[o+1], pix[o+2])
+		dst.Y[yOff2+x] = y0
+		if x+1 < w && hasNextRow {
+			// 内点的 2x2 块全部走常量 4 的路径，省掉逐个像素的计数与
+			// 运行时除法；累加顺序与原逐像素循环相同。
+			//
+			// Interior 2x2 blocks take the constant 4 path, dropping the
+			// per pixel count and runtime division; the accumulation order
+			// is the same as the original per pixel loop.
+			y1, cb1, cr1 := rgbToYCbCrLimited(pix[o+4], pix[o+5], pix[o+6])
+			dst.Y[yOff2+x+1] = y1
+			o2 := yOffNext + x*4
+			y2, cb2, cr2 := rgbToYCbCrLimited(pix[o2], pix[o2+1], pix[o2+2])
+			dst.Y[yOffNext2+x] = y2
+			y3, cb3, cr3 := rgbToYCbCrLimited(pix[o2+4], pix[o2+5], pix[o2+6])
+			dst.Y[yOffNext2+x+1] = y3
+			sumCb := int(cb0) + int(cb1) + int(cb2) + int(cb3)
+			sumCr := int(cr0) + int(cr1) + int(cr2) + int(cr3)
+			dst.Cb[ci+x/2] = uint8((sumCb + 2) >> 2)
+			dst.Cr[ci+x/2] = uint8((sumCr + 2) >> 2)
+			continue
+		}
+		sumCb, sumCr, n := int(cb0), int(cr0), 1
+		if x+1 < w {
+			o1 := o + 4
+			y1, cb1, cr1 := rgbToYCbCrLimited(pix[o1], pix[o1+1], pix[o1+2])
+			dst.Y[yOff2+x+1] = y1
+			sumCb += int(cb1)
+			sumCr += int(cr1)
+			n++
+		}
+		if hasNextRow {
+			o2 := yOffNext + x*4
+			y2, cb2, cr2 := rgbToYCbCrLimited(pix[o2], pix[o2+1], pix[o2+2])
+			dst.Y[yOffNext2+x] = y2
+			sumCb += int(cb2)
+			sumCr += int(cr2)
+			n++
+			if x+1 < w {
+				o3 := o2 + 4
+				y3, cb3, cr3 := rgbToYCbCrLimited(pix[o3], pix[o3+1], pix[o3+2])
+				dst.Y[yOffNext2+x+1] = y3
+				sumCb += int(cb3)
+				sumCr += int(cr3)
+				n++
+			}
+		}
+		dst.Cb[ci+x/2] = uint8((sumCb + n/2) / n)
+		dst.Cr[ci+x/2] = uint8((sumCr + n/2) / n)
+	}
 }
 
 // rgbToYCbCrLimited 按 BT.601 的有限范围（亮度 16-235、色度 16-240）把 RGB 转成

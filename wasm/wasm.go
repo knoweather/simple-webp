@@ -1,12 +1,13 @@
 //go:build js && wasm
 
-// Package wasm 是 WebP 的 WebAssembly（WASM）解码前端，供浏览器与 Node.js
-// 使用：把 WebP 字节流解码成 RGBA 像素，不做编码，也不依赖 libwebp 或 cgo。
-// 构建方式见仓库的 wasm/README.md。
+// Package wasm 是 WebP 的 WebAssembly（WASM）前端，供浏览器与 Node.js 使用：
+// 把 WebP 字节流解码成 RGBA 像素，也提供 RGBA→WebP 的编码函数供差分测试；
+// 不依赖 libwebp 或 cgo。构建方式见仓库的 wasm/README.md。
 //
-// Package wasm is the WebAssembly (WASM) front end for WebP decoding in the
-// browser and in Node.js: it decodes a WebP byte stream into RGBA pixels and
-// never encodes, with no libwebp and no cgo. See wasm/README.md for the build.
+// Package wasm is the WebAssembly (WASM) front end for WebP in the browser and
+// in Node.js: it decodes a WebP byte stream into RGBA pixels and also exposes
+// RGBA→WebP encoding for differential testing, with no libwebp and no cgo.
+// See wasm/README.md for the build.
 package wasm
 
 import (
@@ -24,6 +25,8 @@ import (
 //	                                     alphaOffset, alphaLength }, ... ]             | { error }
 //	webpInfo(bytes)                -> { width, height, hasAlpha, hasAnimation,
 //	                                    hasICC, hasEXIF, hasXMP, frameCount }          | { error }
+//	webpEncodeLossless(rgba, w, h)  -> Uint8Array                                      | { error }
+//	webpEncodeLossy(rgba, w, h, q)  -> Uint8Array                                      | { error }
 //
 // bytes 可为 Uint8Array 或 ArrayBuffer。rgba 是直通 alpha 像素的 Uint8Array
 // （行优先，Width*Height*4 字节）。调用方必须同步消费它，例如
@@ -41,6 +44,8 @@ import (
 //	                                     alphaOffset, alphaLength }, ... ]             | { error }
 //	webpInfo(bytes)                -> { width, height, hasAlpha, hasAnimation,
 //	                                    hasICC, hasEXIF, hasXMP, frameCount }          | { error }
+//	webpEncodeLossless(rgba, w, h)  -> Uint8Array                                      | { error }
+//	webpEncodeLossy(rgba, w, h, q)  -> Uint8Array                                      | { error }
 //
 // bytes may be a Uint8Array or an ArrayBuffer. rgba is a Uint8Array of
 // straight-alpha pixels (row-major, Width*Height*4). Consume it synchronously
@@ -54,6 +59,56 @@ func Register() {
 	js.Global().Set("webpDecodeFrame", js.FuncOf(decodeFrameFunc))
 	js.Global().Set("webpFrameIndex", js.FuncOf(frameIndexFunc))
 	js.Global().Set("webpInfo", js.FuncOf(infoFunc))
+	js.Global().Set("webpEncodeLossless", js.FuncOf(encodeLosslessFunc))
+	js.Global().Set("webpEncodeLossy", js.FuncOf(encodeLossyFunc))
+}
+
+// encodeLosslessFunc / encodeLossyFunc 把直通 alpha 的 RGBA 字节编码为 WebP；
+// 参数不足或编码失败时返回 { error } 对象，成功时返回 Uint8Array。
+//
+// encodeLosslessFunc / encodeLossyFunc encode straight-alpha RGBA bytes into
+// WebP; missing arguments or encoding failures return an { error } object,
+// otherwise the WebP bytes as a Uint8Array.
+func encodeLosslessFunc(_ js.Value, args []js.Value) any {
+	return encodeFunc(args, false)
+}
+
+func encodeLossyFunc(_ js.Value, args []js.Value) any {
+	return encodeFunc(args, true)
+}
+
+func encodeFunc(args []js.Value, lossy bool) any {
+	minArgs := 3
+	name := "webpEncodeLossless"
+	if lossy {
+		minArgs = 4
+		name = "webpEncodeLossy"
+	}
+	if len(args) < minArgs {
+		if lossy {
+			return errObj(name + ": missing rgba, width, height or quality")
+		}
+		return errObj(name + ": missing rgba, width, height")
+	}
+	rgba, e := bytesFromJS(args[0])
+	if e != nil {
+		return errObj(e.Error())
+	}
+	for i := 1; i < minArgs; i++ {
+		if args[i].Type() != js.TypeNumber {
+			return errObj(name + ": numeric argument expected")
+		}
+	}
+	w, h := args[1].Int(), args[2].Int()
+	quality := 0
+	if lossy {
+		quality = args[3].Int()
+	}
+	out, e := EncodeRGBA(rgba, w, h, lossy, quality)
+	if e != nil {
+		return errObj(e.Error())
+	}
+	return bytesToJS(out)
 }
 
 // decodeFunc 是 webpDecode 的 JS 回调：缺少入参或解码失败时返回 { error } 对象，

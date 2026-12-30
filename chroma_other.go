@@ -1,4 +1,4 @@
-//go:build (!amd64 && !arm64 && !wasm) || purego
+//go:build (!amd64 && !arm64 && !wasm && !riscv64) || purego
 
 package simple_webp
 

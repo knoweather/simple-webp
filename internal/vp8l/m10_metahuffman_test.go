@@ -94,11 +94,11 @@ func TestMetaHuffmanRoundTrip(t *testing.T) {
 	const w, h = 128, 64
 	pix := newMixedImage(w, h)
 
-	withMeta, err := encodeStream(pix, w, h, 1, false, false, true)
+	withMeta, err := encodeStream(pix, w, h, 1, false, false, true, false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	plain, err := encodeStream(pix, w, h, 1, false, false, false)
+	plain, err := encodeStream(pix, w, h, 1, false, false, false, false)
 	if err != nil {
 		t.Fatal(err)
 	}

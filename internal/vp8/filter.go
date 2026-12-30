@@ -1,5 +1,7 @@
 package vp8
 
+import "math/bits"
+
 // 环路滤波（deblocking），见 RFC 6386 第 15 节。
 // Loop filtering, section 15 of RFC 6386.
 
@@ -87,14 +89,28 @@ func filter2(p *plane, level, index, iStep, jStep int) {
 }
 
 // filter246 沿一条边对 2、4 或 6 像素宽的带做平滑，属于普通滤波（normal filter）。
+// 支持 AVX2 的机器走汇编内核（filter246SIMD），其余情况走标量参考实现，
+// 两者逐位一致。
 // 先用 level 做粗判，再用 ilevel 逐像素检查是否跨过边缘；
 // 边缘较陡（超过 hlevel）时只平滑内侧两像素，否则按 fourNotSix
 // 平滑 4 或 6 个像素。
 // filter246 smooths a two, four or six pixel band along one edge, the
-// normal filter. It gates on level first, then checks each pixel against
+// normal filter. Machines with AVX2 take the assembly kernel
+// (filter246SIMD), everything else takes the scalar reference; the two agree
+// bit for bit. It gates on level first, then checks each pixel against
 // ilevel; a steep edge (above hlevel) gets the inner two pixels only,
 // otherwise four or six pixels are smoothed per fourNotSix.
 func filter246(p *plane, n, level, ilevel, hlevel, index, iStep, jStep int, fourNotSix bool) {
+	if filter246SIMD(p, n, level, ilevel, hlevel, index, iStep, jStep, fourNotSix) {
+		return
+	}
+	filter246Scalar(p, n, level, ilevel, hlevel, index, iStep, jStep, fourNotSix)
+}
+
+// filter246Scalar 是 filter246 的标量参考实现，也是汇编内核的对照基准。
+// filter246Scalar is the scalar reference implementation of filter246 and the
+// baseline the assembly kernel is checked against.
+func filter246Scalar(p *plane, n, level, ilevel, hlevel, index, iStep, jStep int, fourNotSix bool) {
 	pix := p.pix
 	for ; n > 0; n, index = n-1, index+iStep {
 		p3 := int(pix[index-4*jStep])
@@ -226,10 +242,8 @@ func (d *decoder) normalFilter() {
 
 // absInt 返回整数绝对值。/ absInt returns the absolute value of an int.
 func absInt(x int) int {
-	if x < 0 {
-		return -x
-	}
-	return x
+	m := x >> (bits.UintSize - 1)
+	return (x ^ m) - m
 }
 
 // clamp15 把值钳制到 [-16, 15]。/ clamp15 clamps x to [-16, 15].
@@ -241,11 +255,5 @@ func clamp127(x int) int { return clipInt(x, -128, 127) }
 // clamp255 把值钳制到 [0, 255] 并返回一个字节。
 // clamp255 clamps x to [0, 255] and returns it as a byte.
 func clamp255(x int) byte {
-	if x < 0 {
-		return 0
-	}
-	if x > 255 {
-		return 255
-	}
-	return byte(x)
+	return byte(min(max(x, 0), 255))
 }

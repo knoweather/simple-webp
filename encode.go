@@ -23,15 +23,19 @@ type EncodeOptions struct {
 	// its zero value is false, so making it meaningful would silently turn every
 	// caller that never set it into a lossy encoder.
 	Lossless bool
-	// Method 以速度换压缩率：0 只存储字面量，1 追加减绿（subtract green）
-	// 变换、颜色索引和 LZ77，2（默认）再应用预测器变换。取值必须是 0、1 或 2；
-	// 越界的 Method 不会被静默兜底，而是返回错误。
+	// Method 以速度换压缩率：0 不施加变换、不用颜色缓存（LZ77 与熵编码照常
+	// 执行），1 追加减绿（subtract green）变换、颜色索引、颜色缓存、二维
+	// 邻域距离码与预测器开/关取短者，2（默认）再让颜色变换参与赛跑、按比特
+	// 成本挑选 LZ77 匹配并尝试 meta 前缀码。取值必须是 0、1 或 2；越界的
+	// Method 不会被静默兜底，而是返回错误。
 	//
-	// Method trades speed for size: 0 stores literals only, 1 adds the
-	// subtract green transform, colour indexing and LZ77, 2 (the default)
-	// also applies a predictor transform. Only 0, 1 and 2 are accepted; an
-	// out-of-range Method is not silently fallen back to the default but
-	// returns an error.
+	// Method trades speed for size: 0 applies no transform and no colour cache
+	// (LZ77 and entropy coding still run), 1 adds the subtract green transform,
+	// colour indexing, the colour cache, two dimensional distance codes and
+	// keeps the shorter of the predictor variants, 2 (the default) also races
+	// the colour transform, picks LZ77 matches by bit cost and tries meta prefix
+	// codes. Only 0, 1 and 2 are accepted; an out-of-range Method is not
+	// silently fallen back to the default but returns an error.
 	Method int
 	// ICCP 是内嵌的 ICC 色彩配置原始字节；非空时写出带标志位的 VP8X 与 ICCP。
 	//

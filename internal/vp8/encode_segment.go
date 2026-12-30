@@ -224,11 +224,23 @@ func setupSegmentQuant(d *decoder, baseQI int, delta [nSegment]int8) {
 // 的读取一一对应：第一位为假时由第二位在段 0/1 间抉择，为真时由第三位在
 // 段 2/3 间抉择。概率取本帧方案里的值。
 //
+// 第三位的取值方向不能写反：解码端算的是「段 = 读出的位 + 2」，所以段 3 要写
+// true、段 2 写 false。写反会让解码端把 2、3 两段对调——编码端按 +d 量化、
+// 解码端却按 +2d 反量化，重建从第一个宏块就分叉，误差还顺着预测一路累积，
+// 画质随画幅增大急剧崩坏（5568² 实测 PSNR 只有 19 dB）。
+//
 // writeSegmentID emits the segment ID of one macroblock into the first
 // partition, the tree mirroring what the decoder's reconstruct reads: a false
 // first bit lets the second bit choose between segments 0 and 1, a true one
 // lets the third bit choose between 2 and 3. The probabilities are the ones of
 // this frame's plan.
+//
+// The third bit's polarity matters: the decoder computes "segment = bit + 2",
+// so segment 3 writes true and segment 2 writes false. Reversing it swaps
+// segments 2 and 3 on the decoder side: the encoder quantises at +d while the
+// decoder dequantises at +2d, reconstruction diverges from the first macroblock
+// and the error accumulates through prediction, collapsing quality as frames
+// grow (5568^2 measured only 19 dB PSNR).
 func (e *encoder) writeSegmentID(seg int) {
 	h := &e.hdr
 	if seg < 2 {
@@ -237,5 +249,5 @@ func (e *encoder) writeSegmentID(seg int) {
 		return
 	}
 	h.putBit(e.seg.prob[0], true)
-	h.putBit(e.seg.prob[2], seg == 2)
+	h.putBit(e.seg.prob[2], seg == 3)
 }

@@ -93,26 +93,14 @@ func (p *plane) fillOverhang(y int) {
 //
 // clip255 clamps v to the [0, 255] range.
 func clip255(v int) byte {
-	if v < 0 {
-		return 0
-	}
-	if v > 255 {
-		return 255
-	}
-	return byte(v)
+	return byte(min(max(v, 0), 255))
 }
 
 // clipInt 把 v 截断到 [lo, hi] 范围。
 //
 // clipInt clamps v to the [lo, hi] range.
 func clipInt(v, lo, hi int) int {
-	if v < lo {
-		return lo
-	}
-	if v > hi {
-		return hi
-	}
-	return v
+	return min(max(v, lo), hi)
 }
 
 // avg2 把 (a+b)/2 向上取整。
@@ -130,63 +118,86 @@ func avg3(a, b, c int) int { return (a + 2*b + c + 2) >> 2 }
 // predict4 writes the 4x4 predicted block with its top left corner at (x, y).
 func (d *decoder) predict4(mode uint8, x, y int) {
 	p := d.y
-	a := int(p.pix[p.at(x-1, y-1)])
-	b := int(p.pix[p.at(x+0, y-1)])
-	c := int(p.pix[p.at(x+1, y-1)])
-	dd := int(p.pix[p.at(x+2, y-1)])
-	e := int(p.pix[p.at(x+3, y-1)])
-	// 宏块最右块右侧的四个像素取自宏块上方那一行，而不是块上方那一行：
-	// 此时右侧相邻宏块还没有解码。
-	// 宏块最右块右侧的四个像素取自宏块上方那一行，而不是该块上方那一行：
-	// 此时右侧相邻宏块还没有解码。
-	// The four pixels right of the rightmost block of a macroblock are taken
-	// from the row above the macroblock, not from the row above the block:
-	// the neighbouring macroblock has not been decoded yet at this point.
-	var f, g, h, i8 int
-	if x&15 == 12 {
-		f, g, h, i8 = int(d.tr[0]), int(d.tr[1]), int(d.tr[2]), int(d.tr[3])
-	} else {
-		f = int(p.pix[p.at(x+4, y-1)])
-		g = int(p.pix[p.at(x+5, y-1)])
-		h = int(p.pix[p.at(x+6, y-1)])
-		i8 = int(p.pix[p.at(x+7, y-1)])
-	}
-	pp := int(p.pix[p.at(x-1, y+0)])
-	q := int(p.pix[p.at(x-1, y+1)])
-	r := int(p.pix[p.at(x-1, y+2)])
-	s := int(p.pix[p.at(x-1, y+3)])
+	stride := p.stride
+	base := p.at(x, y)
+	top := base - stride
+	b := int(p.pix[top])
+	c := int(p.pix[top+1])
+	dd := int(p.pix[top+2])
+	e := int(p.pix[top+3])
+	b1 := base + stride
+	b2 := b1 + stride
+	b3 := b2 + stride
 
+	// 每个模式只读自己用到的邻居像素：主模式里的 DC/TM/HE 不需要右上四个
+	// 像素，也就不必进入 x&15==12 的分支去取 d.tr。
+	// Every mode loads only the neighbours it actually uses: DC/TM/HE do not
+	// need the four top right pixels, so they skip the x&15==12 branch to d.tr.
 	switch mode {
 	case predDC:
+		pp := int(p.pix[base-1])
+		q := int(p.pix[base+stride-1])
+		r := int(p.pix[base+2*stride-1])
+		s := int(p.pix[base+3*stride-1])
 		avg := (b + c + dd + e + pp + q + r + s + 4) >> 3
-		d.fillBlock4(x, y, byte(avg))
+		fillBlock4At(p, base, byte(avg))
 
 	case predTM:
+		a := int(p.pix[top-1])
+		// 顶行减 a 先算好，四行只做加法与截断；行基址一次算齐，省掉每像素
+		// 一次 at 乘法与数组字面量。
+		// Precompute top minus a, so each row is an add and a clamp; the row
+		// bases are computed once, saving a per pixel at multiply.
+		t0, t1, t2, t3 := b-a, c-a, dd-a, e-a
 		for j := 0; j < 4; j++ {
-			left := [4]int{pp, q, r, s}[j]
-			for i := 0; i < 4; i++ {
-				top := [4]int{b, c, dd, e}[i]
-				p.pix[p.at(x+i, y+j)] = clip255(left + top - a)
-			}
+			left := int(p.pix[base-1])
+			row := p.pix[base : base+4]
+			row[0] = clip255(left + t0)
+			row[1] = clip255(left + t1)
+			row[2] = clip255(left + t2)
+			row[3] = clip255(left + t3)
+			base += stride
 		}
 
 	case predVE:
-		col := [4]int{avg3(a, b, c), avg3(b, c, dd), avg3(c, dd, e), avg3(dd, e, f)}
-		for j := 0; j < 4; j++ {
-			for i := 0; i < 4; i++ {
-				p.pix[p.at(x+i, y+j)] = byte(col[i])
-			}
+		a := int(p.pix[top-1])
+		var f int
+		if x&15 == 12 {
+			f = int(d.tr[0])
+		} else {
+			f = int(p.pix[top+4])
+		}
+		c0 := byte(avg3(a, b, c))
+		c1 := byte(avg3(b, c, dd))
+		c2 := byte(avg3(c, dd, e))
+		c3 := byte(avg3(dd, e, f))
+		for _, rb := range [4]int{base, b1, b2, b3} {
+			row := p.pix[rb : rb+4]
+			row[0], row[1], row[2], row[3] = c0, c1, c2, c3
 		}
 
 	case predHE:
-		row := [4]int{avg3(a, pp, q), avg3(pp, q, r), avg3(q, r, s), avg3(r, s, s)}
-		for j := 0; j < 4; j++ {
-			for i := 0; i < 4; i++ {
-				p.pix[p.at(x+i, y+j)] = byte(row[j])
-			}
+		a := int(p.pix[top-1])
+		pp := int(p.pix[base-1])
+		q := int(p.pix[base+stride-1])
+		r := int(p.pix[base+2*stride-1])
+		s := int(p.pix[base+3*stride-1])
+		for j, v := range [4]byte{
+			byte(avg3(a, pp, q)),
+			byte(avg3(pp, q, r)),
+			byte(avg3(q, r, s)),
+			byte(avg3(r, s, s)),
+		} {
+			row := p.pix[base+j*stride : base+j*stride+4]
+			row[0], row[1], row[2], row[3] = v, v, v, v
 		}
 
 	case predRD:
+		a := int(p.pix[top-1])
+		pp := int(p.pix[base-1])
+		q := int(p.pix[base+stride-1])
+		r := int(p.pix[base+2*stride-1])
+		s := int(p.pix[base+3*stride-1])
 		srq := avg3(s, r, q)
 		rqp := avg3(r, q, pp)
 		qpa := avg3(q, pp, a)
@@ -194,12 +205,16 @@ func (d *decoder) predict4(mode uint8, x, y int) {
 		abc := avg3(a, b, c)
 		bcd := avg3(b, c, dd)
 		cde := avg3(c, dd, e)
-		d.set4(x, y+0, pab, abc, bcd, cde)
-		d.set4(x, y+1, qpa, pab, abc, bcd)
-		d.set4(x, y+2, rqp, qpa, pab, abc)
-		d.set4(x, y+3, srq, rqp, qpa, pab)
+		set4At(p, base, pab, abc, bcd, cde)
+		set4At(p, b1, qpa, pab, abc, bcd)
+		set4At(p, b2, rqp, qpa, pab, abc)
+		set4At(p, b3, srq, rqp, qpa, pab)
 
 	case predVR:
+		a := int(p.pix[top-1])
+		pp := int(p.pix[base-1])
+		q := int(p.pix[base+stride-1])
+		r := int(p.pix[base+2*stride-1])
 		ab := avg2(a, b)
 		bc := avg2(b, c)
 		cd := avg2(c, dd)
@@ -210,14 +225,25 @@ func (d *decoder) predict4(mode uint8, x, y int) {
 		abc := avg3(a, b, c)
 		bcd := avg3(b, c, dd)
 		cde := avg3(c, dd, e)
-		d.set4(x, y+0, ab, bc, cd, de)
-		d.set4(x, y+1, pab, abc, bcd, cde)
-		d.set4(x, y+2, qpa, ab, bc, cd)
-		d.set4(x, y+3, rqp, pab, abc, bcd)
+		set4At(p, base, ab, bc, cd, de)
+		set4At(p, b1, pab, abc, bcd, cde)
+		set4At(p, b2, qpa, ab, bc, cd)
+		set4At(p, b3, rqp, pab, abc, bcd)
 
 	case predLD:
-		// LD 与 VL 只看顶行，所以它们的 a..h 就是 top[0..7]。
-		// LD and VL only look at the top row, so their a..h are top[0..7].
+		// LD 与 VL 只看顶行，顶行八像素 a..i 里 a 是 top-1 的左上像素、
+		// b..i 是 top..top+7。
+		// LD and VL only look at the top row; in a..i, a is the top left corner
+		// at top-1 and b..i are top..top+7.
+		var f, g, h, i8 int
+		if x&15 == 12 {
+			f, g, h, i8 = int(d.tr[0]), int(d.tr[1]), int(d.tr[2]), int(d.tr[3])
+		} else {
+			f = int(p.pix[top+4])
+			g = int(p.pix[top+5])
+			h = int(p.pix[top+6])
+			i8 = int(p.pix[top+7])
+		}
 		abc := avg3(b, c, dd)
 		bcd := avg3(c, dd, e)
 		cde := avg3(dd, e, f)
@@ -225,12 +251,21 @@ func (d *decoder) predict4(mode uint8, x, y int) {
 		efg := avg3(f, g, h)
 		fgh := avg3(g, h, i8)
 		ghh := avg3(h, i8, i8)
-		d.set4(x, y+0, abc, bcd, cde, def)
-		d.set4(x, y+1, bcd, cde, def, efg)
-		d.set4(x, y+2, cde, def, efg, fgh)
-		d.set4(x, y+3, def, efg, fgh, ghh)
+		set4At(p, base, abc, bcd, cde, def)
+		set4At(p, b1, bcd, cde, def, efg)
+		set4At(p, b2, cde, def, efg, fgh)
+		set4At(p, b3, def, efg, fgh, ghh)
 
 	case predVL:
+		var f, g, h, i8 int
+		if x&15 == 12 {
+			f, g, h, i8 = int(d.tr[0]), int(d.tr[1]), int(d.tr[2]), int(d.tr[3])
+		} else {
+			f = int(p.pix[top+4])
+			g = int(p.pix[top+5])
+			h = int(p.pix[top+6])
+			i8 = int(p.pix[top+7])
+		}
 		ab := avg2(b, c)
 		bc := avg2(c, dd)
 		cd := avg2(dd, e)
@@ -241,12 +276,17 @@ func (d *decoder) predict4(mode uint8, x, y int) {
 		def := avg3(e, f, g)
 		efg := avg3(f, g, h)
 		fgh := avg3(g, h, i8)
-		d.set4(x, y+0, ab, bc, cd, de)
-		d.set4(x, y+1, abc, bcd, cde, def)
-		d.set4(x, y+2, bc, cd, de, efg)
-		d.set4(x, y+3, bcd, cde, def, fgh)
+		set4At(p, base, ab, bc, cd, de)
+		set4At(p, b1, abc, bcd, cde, def)
+		set4At(p, b2, bc, cd, de, efg)
+		set4At(p, b3, bcd, cde, def, fgh)
 
 	case predHD:
+		a := int(p.pix[top-1])
+		pp := int(p.pix[base-1])
+		q := int(p.pix[base+stride-1])
+		r := int(p.pix[base+2*stride-1])
+		s := int(p.pix[base+3*stride-1])
 		sr := avg2(s, r)
 		rq := avg2(r, q)
 		qp := avg2(q, pp)
@@ -257,45 +297,48 @@ func (d *decoder) predict4(mode uint8, x, y int) {
 		pab := avg3(pp, a, b)
 		abc := avg3(a, b, c)
 		bcd := avg3(b, c, dd)
-		d.set4(x, y+0, pa, pab, abc, bcd)
-		d.set4(x, y+1, qp, qpa, pa, pab)
-		d.set4(x, y+2, rq, rqp, qp, qpa)
-		d.set4(x, y+3, sr, srq, rq, rqp)
+		set4At(p, base, pa, pab, abc, bcd)
+		set4At(p, b1, qp, qpa, pa, pab)
+		set4At(p, b2, rq, rqp, qp, qpa)
+		set4At(p, b3, sr, srq, rq, rqp)
 
 	case predHU:
+		pp := int(p.pix[base-1])
+		q := int(p.pix[base+stride-1])
+		r := int(p.pix[base+2*stride-1])
+		s := int(p.pix[base+3*stride-1])
 		pq := avg2(pp, q)
 		qr := avg2(q, r)
 		rs := avg2(r, s)
 		pqr := avg3(pp, q, r)
 		qrs := avg3(q, r, s)
 		rss := avg3(r, s, s)
-		d.set4(x, y+0, pq, pqr, qr, qrs)
-		d.set4(x, y+1, qr, qrs, rs, rss)
-		d.set4(x, y+2, rs, rss, s, s)
-		d.set4(x, y+3, s, s, s, s)
+		set4At(p, base, pq, pqr, qr, qrs)
+		set4At(p, b1, qr, qrs, rs, rss)
+		set4At(p, b2, rs, rss, s, s)
+		set4At(p, b3, s, s, s, s)
 	}
 }
 
-// set4 写出一行四个像素。
+// set4At 在平面的 base 位置写出一行四个像素。
 //
-// set4 writes one row of four pixels.
-func (d *decoder) set4(x, y int, v0, v1, v2, v3 int) {
-	p := d.y
-	p.pix[p.at(x+0, y)] = clip255(v0)
-	p.pix[p.at(x+1, y)] = clip255(v1)
-	p.pix[p.at(x+2, y)] = clip255(v2)
-	p.pix[p.at(x+3, y)] = clip255(v3)
+// set4At writes one row of four pixels at base in the plane.
+func set4At(p *plane, base int, v0, v1, v2, v3 int) {
+	row := p.pix[base : base+4]
+	row[0] = clip255(v0)
+	row[1] = clip255(v1)
+	row[2] = clip255(v2)
+	row[3] = clip255(v3)
 }
 
-// fillBlock4 把 4x4 块全部填充为常量 v。
+// fillBlock4At 把以 base 为左上角的 4x4 块填成常量 v。
 //
-// fillBlock4 fills a 4x4 block with the constant v.
-func (d *decoder) fillBlock4(x, y int, v byte) {
-	p := d.y
+// fillBlock4At fills the 4x4 block at base with the constant v.
+func fillBlock4At(p *plane, base int, v byte) {
 	for j := 0; j < 4; j++ {
-		for i := 0; i < 4; i++ {
-			p.pix[p.at(x+i, y+j)] = v
-		}
+		row := p.pix[base : base+4]
+		row[0], row[1], row[2], row[3] = v, v, v, v
+		base += p.stride
 	}
 }
 
@@ -328,23 +371,34 @@ func (d *decoder) predict8(p *plane, mode uint8, x, y int) {
 	case predDCTopLeft:
 		fillBlock(p, x, y, 8, 128)
 	case predTM:
+		top := p.pix[p.at(x, y-1):]
+		base := p.at(x, y)
+		leftIdx := p.at(x-1, y)
 		for j := 0; j < 8; j++ {
-			left := int(p.pix[p.at(x-1, y+j)])
-			for i := 0; i < 8; i++ {
-				top := int(p.pix[p.at(x+i, y-1)])
-				p.pix[p.at(x+i, y+j)] = clip255(left + top - a)
+			left := int(p.pix[leftIdx+j*p.stride])
+			row := p.pix[base : base+8]
+			for i := range row {
+				row[i] = clip255(left + int(top[i]) - a)
 			}
+			base += p.stride
 		}
 	case predVE:
+		top := p.pix[p.at(x, y-1):]
+		base := p.at(x, y)
 		for j := 0; j < 8; j++ {
-			copy(p.pix[p.at(x, y+j):p.at(x, y+j)+8], p.pix[p.at(x, y-1):p.at(x, y-1)+8])
+			copy(p.pix[base:base+8], top[:8])
+			base += p.stride
 		}
 	case predHE:
+		base := p.at(x, y)
+		leftIdx := p.at(x-1, y)
 		for j := 0; j < 8; j++ {
-			left := p.pix[p.at(x-1, y+j)]
-			for i := 0; i < 8; i++ {
-				p.pix[p.at(x+i, y+j)] = left
+			left := p.pix[leftIdx+j*p.stride]
+			row := p.pix[base : base+8]
+			for i := range row {
+				row[i] = left
 			}
+			base += p.stride
 		}
 	}
 }
@@ -378,23 +432,34 @@ func (d *decoder) predict16(mode uint8, x, y int) {
 	case predDCTopLeft:
 		fillBlock(p, x, y, 16, 128)
 	case predTM:
+		top := p.pix[p.at(x, y-1):]
+		base := p.at(x, y)
+		leftIdx := p.at(x-1, y)
 		for j := 0; j < 16; j++ {
-			left := int(p.pix[p.at(x-1, y+j)])
-			for i := 0; i < 16; i++ {
-				top := int(p.pix[p.at(x+i, y-1)])
-				p.pix[p.at(x+i, y+j)] = clip255(left + top - a)
+			left := int(p.pix[leftIdx+j*p.stride])
+			row := p.pix[base : base+16]
+			for i := range row {
+				row[i] = clip255(left + int(top[i]) - a)
 			}
+			base += p.stride
 		}
 	case predVE:
+		top := p.pix[p.at(x, y-1):]
+		base := p.at(x, y)
 		for j := 0; j < 16; j++ {
-			copy(p.pix[p.at(x, y+j):p.at(x, y+j)+16], p.pix[p.at(x, y-1):p.at(x, y-1)+16])
+			copy(p.pix[base:base+16], top[:16])
+			base += p.stride
 		}
 	case predHE:
+		base := p.at(x, y)
+		leftIdx := p.at(x-1, y)
 		for j := 0; j < 16; j++ {
-			left := p.pix[p.at(x-1, y+j)]
-			for i := 0; i < 16; i++ {
-				p.pix[p.at(x+i, y+j)] = left
+			left := p.pix[leftIdx+j*p.stride]
+			row := p.pix[base : base+16]
+			for i := range row {
+				row[i] = left
 			}
+			base += p.stride
 		}
 	}
 }
@@ -403,10 +468,12 @@ func (d *decoder) predict16(mode uint8, x, y int) {
 //
 // fillBlock fills an n x n block with the constant v, one full row at a time.
 func fillBlock(p *plane, x, y, n int, v byte) {
+	base := p.at(x, y)
 	for j := 0; j < n; j++ {
-		row := p.pix[p.at(x, y+j) : p.at(x, y+j)+n]
+		row := p.pix[base : base+n]
 		for i := range row {
 			row[i] = v
 		}
+		base += p.stride
 	}
 }

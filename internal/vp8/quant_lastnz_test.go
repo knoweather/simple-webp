@@ -30,7 +30,8 @@ func TestQuantBlockRecordsLastNZ(t *testing.T) {
 
 	check := func(blk *[16]int32, base int) {
 		t.Helper()
-		e.quantBlock(blk, base, 1, 0, 1, 0)
+		dcQ, acQ := newQuantizer(1), newQuantizer(1)
+		e.quantBlock(blk, base, &dcQ, &acQ)
 		want := 0
 		for i := 0; i < 16; i++ {
 			if e.levels[base+int(zigzag[i])] != 0 {

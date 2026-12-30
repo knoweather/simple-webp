@@ -11,6 +11,30 @@ const (
 	// maxHuffmanGroups bounds the meta prefix code count so a corrupt file
 	// cannot allocate an unbounded number of trees.
 	maxHuffmanGroups = 1 << 16
+
+	// 绿通道字母表由字面量、长度码与颜色缓存引用拼成；红、蓝、alpha 各 256 个
+	// 字面量符号，距离码 40 个。
+	// The green alphabet holds literals, length codes and cache references; red,
+	// blue and alpha hold 256 literal symbols each, and the distance code has 40.
+	numLiteralCodes  = 256
+	numLengthCodes   = 24
+	numDistanceCodes = 40
+	// greenAlphabetBase 是绿通道字母表的基址：字面量与长度码。颜色缓存引用
+	// 排在其后，故完整的绿字母表还要加上缓存容量。
+	// greenAlphabetBase is the base of the green alphabet (literals and length codes).
+	greenAlphabetBase = numLiteralCodes + numLengthCodes
+	// pixelHashMul 是颜色缓存与 LZ 标签共用的像素哈希乘子。
+	// pixelHashMul is the pixel hash multiplier shared by the colour cache and
+	// the LZ tag.
+	pixelHashMul = 0x1e35a7bd
+	// lzMix1 / lzMix2 是 lzHash 三像素混洗的另两个乘数。
+	// lzMix1 and lzMix2 are the other two multipliers in the three-pixel lzHash mix.
+	lzMix1 = 0x85ebca6b
+	lzMix2 = 0xc2b2ae35
+	// metaGroupMask 从 meta 图像像素的绿色与红色通道里取出码组下标。
+	// metaGroupMask extracts the group index from the green and red channels of
+	// a meta-image pixel.
+	metaGroupMask = 0xffff
 )
 
 // planeCodeToXY 把 120 个短距离码映射为 (x, y) 偏移；码值本身按 1 起始（索引 = 码 - 1）。
@@ -52,6 +76,12 @@ type huffmanGroup struct {
 type decoder struct {
 	br    *bitReader
 	depth int
+	// tableBudget 是本次解码还能用来建查表结构的字节数，见
+	// maxHuffmanTableBytes。
+	//
+	// tableBudget is how many more bytes of lookup tables this decode may
+	// allocate, see maxHuffmanTableBytes.
+	tableBudget int
 }
 
 // decodeImageStream 解码一幅空间编码图像：仅顶层图像可携带变换，子分辨率图像
@@ -192,7 +222,7 @@ func (d *decoder) decodeEntropyImage(width, height int, allowMeta bool) ([]uint3
 	if huffImage != nil {
 		maxIndex := 0
 		for _, p := range huffImage {
-			if index := int(p >> 8 & 0xffff); index > maxIndex {
+			if index := int(p >> 8 & metaGroupMask); index > maxIndex {
 				maxIndex = index
 			}
 		}
@@ -206,24 +236,24 @@ func (d *decoder) decodeEntropyImage(width, height int, allowMeta bool) ([]uint3
 	if cacheBits > 0 {
 		cacheSize = 1 << cacheBits
 	}
-	greenAlphabet := 256 + 24 + cacheSize
+	greenAlphabet := greenAlphabetBase + cacheSize
 	groups := make([]*huffmanGroup, numGroups)
 	for i := 0; i < numGroups; i++ {
 		g := &huffmanGroup{}
 		var err error
-		if g.green, err = readHuffmanCode(d.br, greenAlphabet); err != nil {
+		if g.green, err = readHuffmanCode(d.br, greenAlphabet, &d.tableBudget); err != nil {
 			return nil, fmt.Errorf("group %d green tree at bit %d: %w", i, d.br.bitPos(), err)
 		}
-		if g.red, err = readHuffmanCode(d.br, 256); err != nil {
+		if g.red, err = readHuffmanCode(d.br, numLiteralCodes, &d.tableBudget); err != nil {
 			return nil, fmt.Errorf("group %d red tree at bit %d: %w", i, d.br.bitPos(), err)
 		}
-		if g.blue, err = readHuffmanCode(d.br, 256); err != nil {
+		if g.blue, err = readHuffmanCode(d.br, numLiteralCodes, &d.tableBudget); err != nil {
 			return nil, fmt.Errorf("group %d blue tree at bit %d: %w", i, d.br.bitPos(), err)
 		}
-		if g.alpha, err = readHuffmanCode(d.br, 256); err != nil {
+		if g.alpha, err = readHuffmanCode(d.br, numLiteralCodes, &d.tableBudget); err != nil {
 			return nil, fmt.Errorf("group %d alpha tree at bit %d: %w", i, d.br.bitPos(), err)
 		}
-		if g.dist, err = readHuffmanCode(d.br, 40); err != nil {
+		if g.dist, err = readHuffmanCode(d.br, numDistanceCodes, &d.tableBudget); err != nil {
 			return nil, fmt.Errorf("group %d dist tree at bit %d: %w", i, d.br.bitPos(), err)
 		}
 		groups[i] = g
@@ -253,12 +283,17 @@ func (d *decoder) decodePixels(width, height int, groups []*huffmanGroup, huffIm
 	group := groups[0]
 	blockX, blockY := -1, -1
 	x, y := 0, 0
+	// pos 与 x、y 同步推进：省掉每像素的 y*width+x 乘法。
+	// pos advances together with x and y, saving the y*width+x multiply per
+	// pixel.
+	pos := 0
+	nPix := len(pix)
 	for y < height {
 		if huffImage != nil {
 			bx, by := x>>metaBits, y>>metaBits
 			if bx != blockX || by != blockY {
 				blockX, blockY = bx, by
-				index := int(huffImage[by*metaWidth+bx] >> 8 & 0xffff)
+				index := int(huffImage[by*metaWidth+bx] >> 8 & metaGroupMask)
 				if index >= len(groups) {
 					return nil, errBadBitstream
 				}
@@ -271,7 +306,7 @@ func (d *decoder) decodePixels(width, height int, groups []*huffmanGroup, huffIm
 			return nil, err
 		}
 		switch {
-		case symbol < 256:
+		case symbol < numLiteralCodes:
 			red, err := group.red.decode(br)
 			if err != nil {
 				return nil, err
@@ -280,53 +315,73 @@ func (d *decoder) decodePixels(width, height int, groups []*huffmanGroup, huffIm
 			if err != nil {
 				return nil, err
 			}
-			alpha, err := group.alpha.decode(br)
-			if err != nil {
-				return nil, err
+			// 单叶 alpha 树很常见（整幅 alpha 恒定），这里省掉一次查表调用。
+			// A single leaf alpha tree is common (constant alpha over the whole
+			// image); this skips a whole decode call.
+			var alpha uint32
+			if single := group.alpha.single; single >= 0 {
+				alpha = uint32(single)
+			} else {
+				alpha, err = group.alpha.decode(br)
+				if err != nil {
+					return nil, err
+				}
 			}
 			p := alpha<<24 | red<<16 | symbol<<8 | blue
-			pix[y*width+x] = p
+			pix[pos] = p
 			if cache != nil {
-				cache[(0x1e35a7bd*p)>>cacheShift] = p
+				cache[(pixelHashMul*p)>>cacheShift] = p
 			}
+			pos++
 			x++
 			if x == width {
 				x = 0
 				y++
 			}
 
-		case symbol < 256+24:
-			length := prefixValue(br, symbol-256)
+		case symbol < greenAlphabetBase:
+			length := prefixValue(br, symbol-numLiteralCodes)
 			distSymbol, err := group.dist.decode(br)
 			if err != nil {
 				return nil, err
 			}
 			distCode := int(prefixValue(br, distSymbol))
 			dist := planeCodeToDistance(width, distCode)
-			pos := y*width + x
-			if dist > pos || int(length) > len(pix)-pos {
+			if dist > pos || int(length) > nPix-pos {
 				return nil, errBadBitstream
 			}
-			for i := uint32(0); i < length; i++ {
-				p := pix[pos-dist]
-				pix[pos] = p
-				if cache != nil {
-					cache[(0x1e35a7bd*p)>>cacheShift] = p
-				}
-				pos++
-				x++
-				if x == width {
-					x = 0
-					y++
+			if cache == nil {
+				// 没有颜色缓存时拷贝是一整段周期序列：按段拷贝，重叠部分用
+				// 复制倍增填满，长拷贝不再逐像素走循环。
+				// Without a colour cache the copy is a periodic sequence: copy
+				// in segments, filling overlapping copies by doubling, so long
+				// copies no longer step pixel by pixel.
+				copyOverlapPixels(pix, pos, dist, int(length))
+				pos += int(length)
+				x += int(length)
+				y += x / width
+				x %= width
+			} else {
+				for i := uint32(0); i < length; i++ {
+					p := pix[pos-dist]
+					pix[pos] = p
+					cache[(pixelHashMul*p)>>cacheShift] = p
+					pos++
+					x++
+					if x == width {
+						x = 0
+						y++
+					}
 				}
 			}
 
 		default:
-			index := int(symbol) - (256 + 24)
+			index := int(symbol) - greenAlphabetBase
 			if cache == nil || index >= len(cache) {
 				return nil, errBadBitstream
 			}
-			pix[y*width+x] = cache[index]
+			pix[pos] = cache[index]
+			pos++
 			x++
 			if x == width {
 				x = 0
@@ -338,6 +393,34 @@ func (d *decoder) decodePixels(width, height int, groups []*huffmanGroup, huffIm
 		}
 	}
 	return pix, nil
+}
+
+// copyOverlapPixels 把 pix[pos-dist:pos] 处的模式向前复制到 pix[pos:pos+n]，
+// 允许源与目标重叠（VP8L 规定重叠拷贝逐像素向前推进）。dst 序列因此以 dist
+// 为周期；先搬 dist 个像素，再以倍增方式把已填好的前缀反复复制到后面，
+// 每次都是一次整段拷贝。
+//
+// copyOverlapPixels copies the pattern at pix[pos-dist:pos] forward to
+// pix[pos:pos+n], allowing source and destination to overlap (VP8L defines
+// overlapping copies as advancing one pixel at a time). The destination
+// sequence is therefore periodic with period dist; it copies the first dist
+// pixels and then doubles the filled prefix into the rest, one bulk copy per
+// step.
+func copyOverlapPixels(pix []uint32, pos, dist, n int) {
+	if dist >= n {
+		copy(pix[pos:pos+n], pix[pos-dist:pos-dist+n])
+		return
+	}
+	copy(pix[pos:pos+dist], pix[pos-dist:pos])
+	filled := dist
+	for filled < n {
+		m := filled
+		if n-filled < m {
+			m = n - filled
+		}
+		copy(pix[pos+filled:pos+filled+m], pix[pos:pos+m])
+		filled += m
+	}
 }
 
 // prefixValue 解码长度或距离的前缀码及其附加位：前缀 < 4 直接返回 prefix+1，

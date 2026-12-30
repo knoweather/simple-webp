@@ -8,36 +8,55 @@ const (
 	idctC2 = 35468 // Q16 定标系数：65536 * sin(pi/8) * sqrt(2) / Q16 fixed-point coefficient: 65536 * sin(pi/8) * sqrt(2)
 )
 
+// idct4x4Kernel 是 4x4 逆变换的入口：支持 AVX2 的 amd64 机器在包初始化时把
+// 它换成汇编内核（见 idct_amd64.go），其余平台保持标量实现。两个实现逐位一致。
+//
+// idct4x4Kernel is the entry point of the 4x4 inverse transform: machines that
+// support AVX2 swap in the assembly kernel at package initialisation (see
+// idct_amd64.go) while other platforms keep the scalar implementation. The two
+// agree bit for bit.
+var idct4x4Kernel = addIDCT4PlaneScalar
+
 // addIDCT4Plane 对一个 4x4 块做逆 DCT，并把结果加到平面 (x, y) 处的像素上。
 // addIDCT4Plane applies the inverse DCT of one 4x4 block and adds the result
 // to the plane at (x, y).
 func (d *decoder) addIDCT4Plane(p *plane, x, y, coeffBase int) {
+	idct4x4Kernel(d.coeff[coeffBase:coeffBase+16], p.pix[p.at(x, y):], p.stride)
+}
+
+// addIDCT4PlaneScalar 是 4x4 逆变换的标量参考实现：两趟蝶形与规范 14.3 节一致，
+// 结果加到像素上并钳制到 [0, 255]。coeff 是十六个系数，pix 指向块的左上像素，
+// 行步长为 stride。
+//
+// addIDCT4PlaneScalar is the scalar reference of the 4x4 inverse transform: the
+// two butterfly passes follow section 14.3 of the specification, the result is
+// added to the pixels and clamped to [0, 255]. coeff holds the sixteen
+// coefficients, pix points at the top left pixel of the block and stride is the
+// row stride.
+func addIDCT4PlaneScalar(coeff []int16, pix []byte, stride int) {
 	var m [4][4]int32
 	for i := 0; i < 4; i++ {
-		a := int32(d.coeff[coeffBase+0]) + int32(d.coeff[coeffBase+8])
-		b := int32(d.coeff[coeffBase+0]) - int32(d.coeff[coeffBase+8])
-		c := (int32(d.coeff[coeffBase+4])*idctC2)>>16 - (int32(d.coeff[coeffBase+12])*idctC1)>>16
-		dd := (int32(d.coeff[coeffBase+4])*idctC1)>>16 + (int32(d.coeff[coeffBase+12])*idctC2)>>16
+		a := int32(coeff[i]) + int32(coeff[i+8])
+		b := int32(coeff[i]) - int32(coeff[i+8])
+		c := (int32(coeff[i+4])*idctC2)>>16 - (int32(coeff[i+12])*idctC1)>>16
+		dd := (int32(coeff[i+4])*idctC1)>>16 + (int32(coeff[i+12])*idctC2)>>16
 		m[i][0] = a + dd
 		m[i][1] = b + c
 		m[i][2] = b - c
 		m[i][3] = a - dd
-		coeffBase++
 	}
+	base := 0
 	for j := 0; j < 4; j++ {
 		dc := m[0][j] + 4
 		a := dc + m[2][j]
 		b := dc - m[2][j]
 		c := (m[1][j]*idctC2)>>16 - (m[3][j]*idctC1)>>16
 		dd := (m[1][j]*idctC1)>>16 + (m[3][j]*idctC2)>>16
-		i0 := p.at(x+0, y+j)
-		i1 := p.at(x+1, y+j)
-		i2 := p.at(x+2, y+j)
-		i3 := p.at(x+3, y+j)
-		p.pix[i0] = clip8(int32(p.pix[i0]) + (a+dd)>>3)
-		p.pix[i1] = clip8(int32(p.pix[i1]) + (b+c)>>3)
-		p.pix[i2] = clip8(int32(p.pix[i2]) + (b-c)>>3)
-		p.pix[i3] = clip8(int32(p.pix[i3]) + (a-dd)>>3)
+		pix[base+0] = clip8(int32(pix[base+0]) + (a+dd)>>3)
+		pix[base+1] = clip8(int32(pix[base+1]) + (b+c)>>3)
+		pix[base+2] = clip8(int32(pix[base+2]) + (b-c)>>3)
+		pix[base+3] = clip8(int32(pix[base+3]) + (a-dd)>>3)
+		base += stride
 	}
 }
 
@@ -45,11 +64,12 @@ func (d *decoder) addIDCT4Plane(p *plane, x, y, coeffBase int) {
 // addIDCT4DCPlane adds a block that only has a DC coefficient.
 func (d *decoder) addIDCT4DCPlane(p *plane, x, y, coeffBase int) {
 	dc := (int32(d.coeff[coeffBase+0]) + 4) >> 3
+	base := p.at(x, y)
 	for j := 0; j < 4; j++ {
 		for i := 0; i < 4; i++ {
-			idx := p.at(x+i, y+j)
-			p.pix[idx] = clip8(int32(p.pix[idx]) + dc)
+			p.pix[base+i] = clip8(int32(p.pix[base+i]) + dc)
 		}
+		base += p.stride
 	}
 }
 

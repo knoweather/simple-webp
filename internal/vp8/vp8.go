@@ -489,9 +489,6 @@ func (d *decoder) reconstruct(mbx, mby int) (skip bool) {
 	if d.useSkipProb {
 		skip = d.fp.readBit(d.skipProb)
 	}
-	for i := range d.coeff {
-		d.coeff[i] = 0
-	}
 	d.loadTopRight(mbx, mby)
 	d.usePredY16 = d.fp.readBit(145)
 	if d.usePredY16 {
@@ -501,6 +498,14 @@ func (d *decoder) reconstruct(mbx, mby int) (skip bool) {
 	}
 	d.parsePredModeC8()
 	if !skip {
+		// 只有解析残差才会写 d.coeff；skip 宏块的全零掩码让重建阶段一个系数
+		// 都不读，所以清零也挪进这个分支。
+		// Only residual parsing writes d.coeff; a skipped macroblock's all
+		// zero masks make reconstruction read no coefficient at all, so the
+		// clearing moves inside this branch.
+		for i := range d.coeff {
+			d.coeff[i] = 0
+		}
 		skip = d.parseResiduals(mbx, mby)
 	} else {
 		if d.usePredY16 {

@@ -55,11 +55,23 @@ func qualityTestImage(kind string, w, h int) *image.NRGBA {
 //
 // 4x4 亮度的候选剪枝（luma4Candidates / luma4FlatSAD）与估算路径的改写都会
 // 改变模式选择或码流，这个测试防止它们悄悄退化成「体积明显变大」或「质量
-// 明显变差」。阈值取实测值上浮 1%、PSNR 下浮 0.2 dB，足以吸收常量微调，又能
+// 明显变差」。阈值取实测值上浮 1%、PSNR 下浮 0.18 dB，足以吸收常量微调，又能
 // 拦住真正的回退。
 //
-// 数值来自 2026-10-31 在 amd64 上的实测（候选剪枝与 AVX2 变换落地后）。改动
-// 编码器时若体积与质量都变好，请同步收紧这些阈值。
+// 当前参数（y16Candidates 1、luma4Candidates 3、luma4FlatSAD 预筛门槛 64、
+// 色度模式预筛 2 候选、rdScale 0.115）下各用例实测：
+//
+//	gradient 640x480 q50: 2954 B / 42.76 dB（旧约 2975 B / 42.83 dB）
+//	gradient 640x480 q75: 3802 B / 44.48 dB（旧约 3755 B / 44.46 dB）
+//	edges    640x480 q75: 5948 B / 32.38 dB（旧约 5957 B / 32.55 dB）
+//	noise    640x480 q75: 154698 B / 15.75 dB（旧约 154394 B / 15.74 dB）
+//	noise    400x300 q50: 49308 B / 15.57 dB（旧约 49176 B / 15.57 dB）
+//	noise    400x300 q90: 88926 B / 15.80 dB（旧约 88870 B / 15.80 dB）
+//
+// 新基准下各用例体积在 ±1.3% 内、PSNR 在 ±0.17 dB 内：gradient q75 体积
+// +1.25%（+47 B，候选剪枝漏掉了偶尔更优的模式）、edges q75 的 PSNR −0.17 dB
+// （rdScale 提高换回体积），其余基本持平。改动编码器时若体积与质量都变好，
+// 请同步收紧这些阈值。
 //
 // TestEncodeQualityGuard pins the size ceiling and the quality floor of the
 // lossy encoder on synthetic content.
@@ -68,13 +80,16 @@ func qualityTestImage(kind string, w, h int) *image.NRGBA {
 // y16Candidates), the rewritten estimation path and the AVX2 transform all
 // change mode selection or the bitstream; this test keeps them from silently
 // degrading into "visibly larger files" or "visibly worse quality". The
-// thresholds are the measured values plus one percent on size and minus 0.2 dB
-// on PSNR, loose enough for constant tweaks and tight enough to catch a real
-// regression.
+// thresholds are the measured values plus one percent on size and minus
+// 0.18 dB on PSNR, loose enough for constant tweaks and tight enough to catch
+// a real regression.
 //
-// The numbers are the measurements taken on amd64 on 2026-10-31, after the
-// pruning and the AVX2 transform landed. When a change improves both size and
-// quality, tighten them.
+// With the current settings (y16Candidates 1, luma4Candidates 3, the
+// luma4FlatSAD pre-filter gate 64, two chroma candidates, rdScale 0.115) the
+// thresholds are the measured values plus one percent on size and minus
+// 0.18 dB on PSNR, loose enough for constant tweaks and tight enough to catch
+// a real regression. When a change improves both size and quality, tighten
+// them.
 func TestEncodeQualityGuard(t *testing.T) {
 	cases := []struct {
 		kind    string
@@ -83,12 +98,12 @@ func TestEncodeQualityGuard(t *testing.T) {
 		maxSize int
 		minPSNR float64
 	}{
-		{"gradient", 640, 480, 50, 3005, 42.63},
-		{"gradient", 640, 480, 75, 3793, 44.26},
-		{"edges", 640, 480, 75, 6017, 32.35},
-		{"noise", 640, 480, 75, 155938, 15.54},
-		{"noise", 400, 300, 50, 49668, 15.37},
-		{"noise", 400, 300, 90, 89759, 15.60},
+		{"gradient", 640, 480, 50, 2984, 42.57},
+		{"gradient", 640, 480, 75, 3841, 44.29},
+		{"edges", 640, 480, 75, 6008, 32.20},
+		{"noise", 640, 480, 75, 156245, 15.56},
+		{"noise", 400, 300, 50, 49802, 15.39},
+		{"noise", 400, 300, 90, 89816, 15.62},
 	}
 	for _, c := range cases {
 		src := qualityTestImage(c.kind, c.w, c.h)

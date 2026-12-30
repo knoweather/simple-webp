@@ -108,20 +108,16 @@ func (w *Webp) DecodeInto(dst *image.NRGBA) error {
 	}
 	switch {
 	case w.VP8L != nil:
-		pix, width, height, err := vp8l.DecodeARGBLimit(w.VP8L.Data, defaultMaxPixels)
+		pix, width, height, alphaUsed, err := vp8l.DecodeARGBAlphaLimit(w.VP8L.Data, defaultMaxPixels)
 		if err != nil {
 			return errors.Wrap(err, "webp: vp8l")
 		}
 		if width != w.Width || height != w.Height {
 			return errors.Errorf("webp: bitstream is %dx%d, container says %dx%d", width, height, w.Width, w.Height)
 		}
-		for i, p := range pix {
-			o := i * 4
-			dst.Pix[o+0] = byte(p >> 16)
-			dst.Pix[o+1] = byte(p >> 8)
-			dst.Pix[o+2] = byte(p)
-			dst.Pix[o+3] = byte(p >> 24)
-		}
+		// 重排 ARGB→NRGBA 时顺带在 alphaUsed 为 0 的情况把 alpha 写成 255。
+		// The ARGB to NRGBA reorder also writes alpha 255 when alphaUsed is 0.
+		vp8l.ARGBToNRGBA(dst.Pix, pix, alphaUsed == 0)
 	case w.VP8 != nil:
 		img, err := vp8.DecodeLimit(w.VP8.Data, defaultMaxPixels)
 		if err != nil {

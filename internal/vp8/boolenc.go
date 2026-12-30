@@ -64,11 +64,7 @@ func (e *boolEncoder) init() {
 // putBit encodes one bit with prob as the probability of a zero.
 func (e *boolEncoder) putBit(prob uint8, bit bool) {
 	if e.costMode {
-		if bit {
-			e.costBits += bitCostTable[1][prob]
-		} else {
-			e.costBits += bitCostTable[0][prob]
-		}
+		e.costBits += costBit(prob, bit)
 		return
 	}
 	if e.dry {
@@ -81,31 +77,40 @@ func (e *boolEncoder) putBit(prob uint8, bit bool) {
 		low += split
 		rng = e.rng - split
 	}
-
-	shift := normShift(rng)
+	shift := int(normShiftTable[rng])
 	rng <<= uint(shift)
 	count := e.count + shift
 	if count >= 0 {
-		// offset 是本次移位中越过字节边界的位数，恒在 [1,7]：shift 不超过 7，
-		// 而 count 要越过 0 至少要 offset 位。
-		// offset is how many bits of this shift crossed the byte boundary. It is
-		// always in [1,7]: shift never exceeds 7, and reaching count >= 0 takes at
-		// least offset bits.
-		offset := shift - count
-		if low<<uint(offset-1)&0x80000000 != 0 {
-			e.carry()
-		}
-		e.buf = append(e.buf, byte(low>>uint(24-offset)))
-		low <<= uint(offset)
-		low &= 0xffffff
-		shift = count
-		count -= 8
+		e.putBitSlow(low, rng, count, shift)
+		return
 	}
-	low <<= uint(shift)
-
-	e.low = low
+	e.low = low << uint(shift)
 	e.rng = rng
 	e.count = count
+}
+
+// putBitSlow 是 putBit 里需要定稿一个字节的冷路径：先把进位回传进已写出的
+// 字节，再把 low 的高 8 位追加到输出缓冲。
+//
+// putBitSlow is the cold path of putBit that finalises one byte: it propagates
+// the carry into the bytes already written and then appends the top eight bits
+// of low to the output buffer.
+func (e *boolEncoder) putBitSlow(low, rng uint32, count, shift int) {
+	// offset 是本次移位中越过字节边界的位数，恒在 [1,7]：shift 不超过 7，
+	// 而 count 要越过 0 至少要 offset 位。
+	// offset is how many bits of this shift crossed the byte boundary. It is
+	// always in [1,7]: shift never exceeds 7, and reaching count >= 0 takes at
+	// least offset bits.
+	offset := shift - count
+	if low<<uint(offset-1)&0x80000000 != 0 {
+		e.carry()
+	}
+	e.buf = append(e.buf, byte(low>>uint(24-offset)))
+	low <<= uint(offset)
+	low &= 0xffffff
+	e.low = low << uint(count)
+	e.rng = rng
+	e.count = count - 8
 }
 
 // carry 把进位回传进已写出的字节：末尾连续的 0xff 全部翻成 0x00，再给第一个
@@ -173,6 +178,14 @@ func (e *boolEncoder) finish() []byte {
 	return e.buf
 }
 
+// normShiftTable 以 range 为下标给出把它归一到 [128,255] 所需的左移位数。
+// range 恒在 [1,255]，查表比循环移位快，也省掉一个循环分支。
+//
+// normShiftTable maps a range value to the number of left shifts needed to
+// normalise it into [128,255]. The range always stays in [1,255], and a table
+// lookup beats the shift loop and its branch.
+var normShiftTable [256]uint8
+
 // normShift 返回把 range 归一到 [128,255] 所需的左移位数。
 //
 // normShift returns the number of left shifts that bring range into [128,255].
@@ -199,6 +212,14 @@ func normShift(rng uint32) int {
 // finite.
 var bitCostTable [2][256]float64
 
+// bitCostFlat 是 bitCostTable 的展平副本：下标为 bit*256+prob。估算路径
+// 直接按「比特位决定高位、概率决定低位」一次定位，省掉按比特分支。
+//
+// bitCostFlat is a flattened copy of bitCostTable indexed by bit*256+prob.
+// The estimation path addresses it with the bit selecting the high half and
+// the probability the low half, so no branch on the bit is needed.
+var bitCostFlat [512]float64
+
 func init() {
 	for p := 0; p < 256; p++ {
 		prob := float64(p) / 256
@@ -212,5 +233,62 @@ func init() {
 		}
 		bitCostTable[0][p] = zero
 		bitCostTable[1][p] = one
+		bitCostFlat[p] = zero
+		bitCostFlat[256+p] = one
+	}
+	for r := 1; r < 256; r++ {
+		normShiftTable[r] = uint8(normShift(uint32(r)))
+	}
+}
+
+// tokenCostTable 是默认系数概率表的编码代价版本，布局为
+// [plane][band][ctx][bit][node]。估算循环按 (plane, band, ctx) 取一次行指针，
+// 节点代价直接是 float64，省掉逐 token 查 bitCostFlat 的两层索引与比特位偏移。
+//
+// tokenCostTable is the coding cost form of the default token probability
+// table, laid out as [plane][band][ctx][bit][node]. The estimation loop takes
+// one row pointer per (plane, band, ctx) and reads float64 node costs straight
+// from it, saving the two level bitCostFlat lookup and the bit offset on every
+// token.
+var tokenCostTable [nPlane][nBand][nContext][2][nProb]float64
+
+// predModeCostTable 把 4x4 模式二叉树预先展开成 [above][left][mode] 的码长。
+// 每个值都是初始化时用与运行期完全相同的 writePredMode 估算出来的，浮点加法
+// 顺序一致，所以与逐次调用的结果逐位相同。
+//
+// predModeCostTable expands the 4x4 mode binary tree into [above][left][mode]
+// lengths. Every entry is produced at init by the very same writePredMode the
+// runtime used before, with the same floating point addition order, so the
+// values are bit identical to calling it step by step.
+var predModeCostTable [10][10][10]float64
+
+// init 在 bitCostFlat 就绪后预计算两张代价表；Go 按文件顺序执行同包的
+// init，所以这里的 init 排在算 bitCostFlat 的那个之后。
+//
+// init builds the two cost tables once bitCostFlat is ready; Go runs init
+// functions of a package in file order, so this one follows the one that fills
+// bitCostFlat.
+func init() {
+	for pl := 0; pl < nPlane; pl++ {
+		for b := 0; b < nBand; b++ {
+			for c := 0; c < nContext; c++ {
+				for node := 0; node < nProb; node++ {
+					prob := defaultTokenProb[pl][b][c][node]
+					tokenCostTable[pl][b][c][0][node] = bitCostFlat[int(prob)]
+					tokenCostTable[pl][b][c][1][node] = bitCostFlat[256+int(prob)]
+				}
+			}
+		}
+	}
+	var sink boolEncoder
+	sink.costMode = true
+	for a := 0; a < 10; a++ {
+		for l := 0; l < 10; l++ {
+			for m := 0; m < 10; m++ {
+				sink.costBits = 0
+				writePredMode(&sink, &predProb[a][l], uint8(m))
+				predModeCostTable[a][l][m] = sink.costBits
+			}
+		}
 	}
 }

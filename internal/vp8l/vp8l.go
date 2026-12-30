@@ -31,25 +31,7 @@ func DecodeARGB(data []byte) (pix []uint32, width, height int, err error) {
 // hostile header can not make the decoder allocate more than maxPixels pixels.
 // A maxPixels <= 0 removes the limit.
 func DecodeARGBLimit(data []byte, maxPixels int) (pix []uint32, width, height int, err error) {
-	br := newBitReader(data)
-	if br.readBits(8) != 0x2f {
-		return nil, 0, 0, errors.New("vp8l: bad signature")
-	}
-	width = int(br.readBits(14)) + 1
-	height = int(br.readBits(14)) + 1
-	alphaUsed := br.readBits(1)
-	if version := br.readBits(3); version != 0 {
-		return nil, 0, 0, errors.New("vp8l: unsupported version")
-	}
-	if br.err != nil {
-		return nil, 0, 0, br.err
-	}
-	if maxPixels > 0 && int64(width)*int64(height) > int64(maxPixels) {
-		return nil, 0, 0, ErrTooLarge
-	}
-
-	d := &decoder{br: br}
-	pix, err = d.decodeImageStream(width, height, true)
+	pix, width, height, alphaUsed, err := DecodeARGBAlphaLimit(data, maxPixels)
 	if err != nil {
 		return nil, 0, 0, err
 	}
@@ -59,6 +41,40 @@ func DecodeARGBLimit(data []byte, maxPixels int) (pix []uint32, width, height in
 		}
 	}
 	return pix, width, height, nil
+}
+
+// DecodeARGBAlphaLimit 与 DecodeARGBLimit 相同，但同时返回位流头里的
+// alpha-used 标志：调用方据此把「alphaUsed 为 0 时给每个像素补上
+// alpha=255」与 ARGB→NRGBA 重排融合成一遍写回。
+//
+// DecodeARGBAlphaLimit is DecodeARGBLimit with the alpha-used flag of the
+// bitstream header returned alongside: the caller uses it to fuse "force
+// alpha to 255 when alphaUsed is 0" with the ARGB to NRGBA reorder into a
+// single writing pass.
+func DecodeARGBAlphaLimit(data []byte, maxPixels int) (pix []uint32, width, height int, alphaUsed uint32, err error) {
+	br := newBitReader(data)
+	if br.readBits(8) != 0x2f {
+		return nil, 0, 0, 0, errors.New("vp8l: bad signature")
+	}
+	width = int(br.readBits(14)) + 1
+	height = int(br.readBits(14)) + 1
+	alphaUsed = br.readBits(1)
+	if version := br.readBits(3); version != 0 {
+		return nil, 0, 0, 0, errors.New("vp8l: unsupported version")
+	}
+	if br.err != nil {
+		return nil, 0, 0, 0, br.err
+	}
+	if maxPixels > 0 && int64(width)*int64(height) > int64(maxPixels) {
+		return nil, 0, 0, 0, ErrTooLarge
+	}
+
+	d := &decoder{br: br, tableBudget: maxHuffmanTableBytes}
+	pix, err = d.decodeImageStream(width, height, true)
+	if err != nil {
+		return nil, 0, 0, 0, err
+	}
+	return pix, width, height, alphaUsed, nil
 }
 
 // Decode 解码一条完整的 VP8L 位流，返回 NRGBA 图像；像素预算取默认值。
@@ -71,17 +87,15 @@ func Decode(data []byte) (*image.NRGBA, error) {
 // DecodeLimit 是带显式像素预算的 Decode。
 // DecodeLimit is Decode with an explicit pixel budget.
 func DecodeLimit(data []byte, maxPixels int) (*image.NRGBA, error) {
-	pix, width, height, err := DecodeARGBLimit(data, maxPixels)
+	pix, width, height, alphaUsed, err := DecodeARGBAlphaLimit(data, maxPixels)
 	if err != nil {
 		return nil, err
 	}
 	img := image.NewNRGBA(image.Rect(0, 0, width, height))
-	for i, p := range pix {
-		img.Pix[4*i+0] = byte(p >> 16)
-		img.Pix[4*i+1] = byte(p >> 8)
-		img.Pix[4*i+2] = byte(p)
-		img.Pix[4*i+3] = byte(p >> 24)
-	}
+	// alphaUsed 为 0 时重排顺带把 alpha 写成 255，不再单独扫一遍。
+	// With alphaUsed 0 the reorder writes alpha 255 on the way, saving a
+	// separate full pass.
+	ARGBToNRGBA(img.Pix, pix, alphaUsed == 0)
 	return img, nil
 }
 

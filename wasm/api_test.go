@@ -397,3 +397,48 @@ func TestFlaglessAnimationConsistent(t *testing.T) {
 		t.Fatal("FrameIndex treated a flagless animation-only stream as animated")
 	}
 }
+
+// TestEncodeRGBARoundTrip verifies the host-side encoding helper used by the
+// WASM JS bindings and the Node differential test.
+func TestEncodeRGBARoundTrip(t *testing.T) {
+	const w, h = 17, 11
+	rgba := make([]byte, w*h*4)
+	for i := range rgba {
+		rgba[i] = byte((i*37 + 11) % 256)
+	}
+	lossless, err := EncodeRGBA(rgba, w, h, false, 0)
+	if err != nil {
+		t.Fatalf("lossless encode: %v", err)
+	}
+	got, err := Decode(lossless)
+	if err != nil {
+		t.Fatalf("decode lossless: %v", err)
+	}
+	want := image.NewNRGBA(image.Rect(0, 0, w, h))
+	copy(want.Pix, rgba)
+	if !bytes.Equal(got.RGBA, want.Pix) {
+		t.Fatal("lossless round-trip pixels differ")
+	}
+	lossy, err := EncodeRGBA(rgba, w, h, true, 80)
+	if err != nil {
+		t.Fatalf("lossy encode: %v", err)
+	}
+	if _, err := Decode(lossy); err != nil {
+		t.Fatalf("decode lossy: %v", err)
+	}
+	if _, err := EncodeRGBA(rgba[:10], w, h, false, 0); err == nil {
+		t.Fatal("EncodeRGBA accepted a short rgba buffer")
+	}
+	// 超大边长与溢出乘法必须返回错误，不能 panic 或尝试分配。
+	// Oversized dimensions and overflowing products must return an error
+	// instead of panicking or attempting an allocation.
+	if _, err := EncodeRGBA(nil, 1<<30, 1<<30, false, 0); err == nil {
+		t.Fatal("EncodeRGBA accepted overflowing dimensions")
+	}
+	if _, err := EncodeRGBA(nil, maxImageDimension+1, 1, false, 0); err == nil {
+		t.Fatal("EncodeRGBA accepted dimensions past the lossless limit")
+	}
+	if _, err := EncodeRGBA(nil, maxImageDimension, maxImageDimension, true, 80); err == nil {
+		t.Fatal("EncodeRGBA accepted lossy dimensions past the VP8 limit")
+	}
+}

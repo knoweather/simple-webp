@@ -8,6 +8,14 @@ const (
 	transformColor         = 1
 	transformSubtractGreen = 2
 	transformColorIndexing = 3
+
+	// opaqueBlack 是原点处的不透明黑预测值；predictorModeShift 与
+	// predictorModeMask 定位预测图像像素里的模式字段。
+	// opaqueBlack is the black prediction at the origin; predictorModeShift
+	// and predictorModeMask locate the mode field in a predictor image pixel.
+	opaqueBlack        = 0xff000000
+	predictorModeShift = 8
+	predictorModeMask  = 0xf
 )
 
 // transform 是一个已解码的变换记录。逆变换按位流顺序的逆序施加，
@@ -60,15 +68,13 @@ func packingBits(numColors int) int {
 func (t *transform) inverse(pix []uint32) ([]uint32, error) {
 	switch t.kind {
 	case transformSubtractGreen:
-		for i, p := range pix {
-			pix[i] = addGreen(p)
-		}
+		addGreenSlice(pix)
 		return pix, nil
 	case transformPredictor:
 		inversePredictor(pix, t.xsize, t.ysize, t.bits, t.data)
 		return pix, nil
 	case transformColor:
-		inverseColor(pix, t.xsize, t.ysize, t.bits, t.data)
+		inverseColorSlice(pix, t.xsize, t.ysize, t.bits, t.data)
 		return pix, nil
 	case transformColorIndexing:
 		return inverseColorIndexing(pix, t.xsize, t.ysize, t.bits, t.data), nil
@@ -116,30 +122,47 @@ func clip255(v int) int {
 	return v
 }
 
-// absInt 返回 v 的绝对值，用于计算曼哈顿距离。
-// absInt returns the absolute value of v, used for Manhattan distances.
-func absInt(v int) int {
-	if v < 0 {
-		return -v
-	}
-	return v
-}
-
 // selectPixel 实现预测器模式 11：在左边像素和上边像素中取与 L+T-TL 估计值
 // 曼哈顿距离更近的一个。距离相同时取上边像素，与参考实现一致。
+// 估计值 p = l+t-tl 到 l 的距离是 |t-tl|、到 t 的距离是 |l-tl|，因此直接比较
+// 上边与左边各自到左上像素的距离即可，不用先算出四通道的 p；逐通道的绝对值
+// 用算术右移抹成分支无关的形式，四条通道展开写。
 // selectPixel is predictor mode 11: the left or the top pixel, whichever is
 // closer to the L+T-TL estimate in Manhattan distance. A tie picks the top
-// pixel, as the reference implementation does.
+// pixel, as the reference implementation does. The estimate p = l+t-tl is
+// |t-tl| away from l and |l-tl| away from t, so comparing the distances of the
+// top and the left pixel to the top-left pixel is the same decision without
+// ever forming the four channel p; the per-channel absolute values are written
+// branch-free with arithmetic shifts and unrolled over the four channels.
 func selectPixel(l, t, tl uint32) uint32 {
-	pl, pt := 0, 0
-	for shift := uint(0); shift < 32; shift += 8 {
-		lv := int(l >> shift & 0xff)
-		tv := int(t >> shift & 0xff)
-		tlv := int(tl >> shift & 0xff)
-		p := lv + tv - tlv
-		pl += absInt(p - lv)
-		pt += absInt(p - tv)
-	}
+	dt := int32(t&0xff) - int32(tl&0xff)
+	s := dt >> 31
+	pl := (dt ^ s) - s
+	dl := int32(l&0xff) - int32(tl&0xff)
+	s = dl >> 31
+	pt := (dl ^ s) - s
+
+	dt = int32(t>>8&0xff) - int32(tl>>8&0xff)
+	s = dt >> 31
+	pl += (dt ^ s) - s
+	dl = int32(l>>8&0xff) - int32(tl>>8&0xff)
+	s = dl >> 31
+	pt += (dl ^ s) - s
+
+	dt = int32(t>>16&0xff) - int32(tl>>16&0xff)
+	s = dt >> 31
+	pl += (dt ^ s) - s
+	dl = int32(l>>16&0xff) - int32(tl>>16&0xff)
+	s = dl >> 31
+	pt += (dl ^ s) - s
+
+	dt = int32(t>>24) - int32(tl>>24)
+	s = dt >> 31
+	pl += (dt ^ s) - s
+	dl = int32(l>>24) - int32(tl>>24)
+	s = dl >> 31
+	pt += (dl ^ s) - s
+
 	if pl < pt {
 		return l
 	}
@@ -179,7 +202,7 @@ func clampAddSubtractHalf(a, b uint32) uint32 {
 func predict(mode int, left, top, topLeft, topRight uint32) uint32 {
 	switch mode {
 	case 0:
-		return 0xff000000
+		return opaqueBlack
 	case 1:
 		return left
 	case 2:
@@ -214,18 +237,30 @@ func predict(mode int, left, top, topLeft, topRight uint32) uint32 {
 //
 // 左上像素按不透明纯黑预测；第一整行用左边像素预测，其余各行的第一列用
 // 上边像素预测。最右列的“右上像素”取当前行的最左像素，这与参考实现的行布局一致。
+//
+// 一个块（1<<bits 个像素）里预测模式恒为常数，因此模式判定提到循环外、按模式
+// 特化循环体：既省掉逐像素的 switch，也让不依赖左邻的模式（0/2/4/8/9）摆脱
+// 串行依赖。依赖左邻的模式在循环里用 left 变量传递上一像素的重建值。
+//
 // inversePredictor reconstructs the pixels of the predictor transform.
 //
 // The top left pixel is predicted as opaque black, the whole first row uses
 // the left pixel and the first column of every other row uses the top pixel.
 // The top right pixel of the rightmost column is the leftmost pixel of the
 // current row, as the reference implementation lays its rows out.
+//
+// The predictor mode is constant inside one block (1<<bits pixels), so the
+// mode dispatch moves out of the pixel loop and each mode gets its own loop
+// body: this removes the per pixel switch and lets modes without a left
+// dependency (0/2/4/8/9) run without a serial chain. Modes that read the left
+// pixel carry the reconstructed value of the previous pixel in left.
 func inversePredictor(pix []uint32, width, height, bits int, pred []uint32) {
 	if width <= 0 || height <= 0 || len(pix) < width*height {
 		return
 	}
-	predWidth := divRoundUp(width, 1<<bits)
-	pix[0] = addPixels(pix[0], 0xff000000)
+	blockSize := 1 << bits
+	predWidth := divRoundUp(width, blockSize)
+	pix[0] = addPixels(pix[0], opaqueBlack)
 	for x := 1; x < width; x++ {
 		pix[x] = addPixels(pix[x], pix[x-1])
 	}
@@ -234,16 +269,145 @@ func inversePredictor(pix []uint32, width, height, bits int, pred []uint32) {
 		prev := pix[(y-1)*width : y*width]
 		predRow := pred[(y>>bits)*predWidth:]
 		row[0] = addPixels(row[0], prev[0])
-		for x := 1; x < width; x++ {
-			mode := int(predRow[x>>bits] >> 8 & 0xf)
-			var topRight uint32
-			if x == width-1 {
-				topRight = row[0]
-			} else {
-				topRight = prev[x+1]
+		for x := 1; x < width; {
+			mode := int(predRow[x>>bits]>>predictorModeShift) & predictorModeMask
+			xEnd := ((x >> bits) + 1) << bits
+			if xEnd > width {
+				xEnd = width
 			}
-			row[x] = addPixels(row[x], predict(mode, row[x-1], prev[x], prev[x-1], topRight))
+			switch mode {
+			case 0:
+				for ; x < xEnd; x++ {
+					row[x] = addPixels(row[x], opaqueBlack)
+				}
+			case 1:
+				left := row[x-1]
+				for ; x < xEnd; x++ {
+					left = addPixels(row[x], left)
+					row[x] = left
+				}
+			case 2:
+				for ; x < xEnd; x++ {
+					row[x] = addPixels(row[x], prev[x])
+				}
+			case 3:
+				// 需要右上像素：最右列的特殊取值单独处理。
+				// Uses the top-right pixel: the rightmost column is special.
+				end := xEnd
+				last := end == width
+				if last {
+					end--
+				}
+				for ; x < end; x++ {
+					row[x] = addPixels(row[x], prev[x+1])
+				}
+				if last {
+					row[x] = addPixels(row[x], row[0])
+					x++
+				}
+			case 4:
+				for ; x < xEnd; x++ {
+					row[x] = addPixels(row[x], prev[x-1])
+				}
+			case 5:
+				end := xEnd
+				last := end == width
+				if last {
+					end--
+				}
+				left := row[x-1]
+				for ; x < end; x++ {
+					left = addPixels(row[x], average2(average2(left, prev[x+1]), prev[x]))
+					row[x] = left
+				}
+				if last {
+					left = addPixels(row[x], average2(average2(left, row[0]), prev[x]))
+					row[x] = left
+					x++
+				}
+			case 6:
+				left := row[x-1]
+				for ; x < xEnd; x++ {
+					left = addPixels(row[x], average2(left, prev[x-1]))
+					row[x] = left
+				}
+			case 7:
+				left := row[x-1]
+				for ; x < xEnd; x++ {
+					left = addPixels(row[x], average2(left, prev[x]))
+					row[x] = left
+				}
+			case 8:
+				for ; x < xEnd; x++ {
+					row[x] = addPixels(row[x], average2(prev[x-1], prev[x]))
+				}
+			case 9:
+				end := xEnd
+				last := end == width
+				if last {
+					end--
+				}
+				for ; x < end; x++ {
+					row[x] = addPixels(row[x], average2(prev[x], prev[x+1]))
+				}
+				if last {
+					row[x] = addPixels(row[x], average2(prev[x], row[0]))
+					x++
+				}
+			case 10:
+				end := xEnd
+				last := end == width
+				if last {
+					end--
+				}
+				left := row[x-1]
+				for ; x < end; x++ {
+					top := prev[x]
+					left = addPixels(row[x], average2(average2(left, prev[x-1]), average2(top, prev[x+1])))
+					row[x] = left
+				}
+				if last {
+					top := prev[x]
+					left = addPixels(row[x], average2(average2(left, prev[x-1]), average2(top, row[0])))
+					row[x] = left
+					x++
+				}
+			case 11:
+				predictMode11Row(row, prev, x, xEnd)
+				x = xEnd
+			case 12:
+				left := row[x-1]
+				for ; x < xEnd; x++ {
+					left = addPixels(row[x], clampAddSubtractFull(left, prev[x], prev[x-1]))
+					row[x] = left
+				}
+			case 13:
+				left := row[x-1]
+				for ; x < xEnd; x++ {
+					left = addPixels(row[x], clampAddSubtractHalf(average2(left, prev[x]), prev[x-1]))
+					row[x] = left
+				}
+			default:
+				// 未知模式预测 0，addPixels(v, 0) 即 v 本身，保持不变。
+				// An unknown mode predicts 0 and addPixels(v, 0) is v, so the
+				// residuals stay untouched.
+				x = xEnd
+			}
 		}
+	}
+}
+
+// predictMode11RowScalar 是模式 11 的标量参考实现：逐像素在左邻与上邻之间
+// 按 selectPixel 选择预测值并累加残差；row[xStart-1] 已经重建完毕。
+//
+// predictMode11RowScalar is the scalar reference of mode 11: pixel by pixel it
+// picks between the left and top neighbour per selectPixel and adds the
+// residual; row[xStart-1] is already reconstructed.
+func predictMode11RowScalar(row, prev []uint32, xStart, xEnd int) {
+	left := row[xStart-1]
+	for x := xStart; x < xEnd; x++ {
+		left = addPixels(row[x], selectPixel(left, prev[x], prev[x-1]))
+		row[x] = left
 	}
 }
 
