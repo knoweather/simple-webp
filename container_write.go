@@ -57,6 +57,13 @@ func encodeChunks(imageChunk FourCC, payload []byte, width, height int, iccp, ex
 	if alpha != nil {
 		flags |= FlagAlpha
 	}
+	// 无损 VP8L 把 alpha 压在码流里，不走独立 ALPH 块；但带 VP8X 时规范要求
+	// VP8X 的 alpha 标志与码流头 alpha_used 位一致，否则 libwebp/cv2 只会
+	// 解出 RGB，丢掉 alpha 平面（dirspeed 等双通道数据会少一个字节）。
+	// VP8L 码流头第 36 位（第 5 字节 bit4）是 alpha_used。
+	if imageChunk == VP8LChunk && len(payload) >= 5 && payload[4]&0x10 != 0 {
+		flags |= FlagAlpha
+	}
 	chunks := make([]riffChunk, 0, 6)
 	if flags != 0 {
 		p := make([]byte, 10)
