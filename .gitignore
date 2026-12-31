@@ -5,6 +5,7 @@
 *.out
 .idea/
 .workbuddy-ai/
+.workbuddy/
 
 # local-only notes and drafts
 DESIGN.md
