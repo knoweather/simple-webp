@@ -47,7 +47,7 @@ var (
 //
 // init fills the five precomputed tables at program start.
 func init() {
-	for i := 0; i < 256; i++ {
+	for i := range 256 {
 		yTab[i] = (i * 19077) >> 8
 		vrTab[i] = (i * 26149) >> 8
 		ugTab[i] = (i * 6419) >> 8

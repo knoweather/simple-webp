@@ -57,7 +57,7 @@ func decodeAlphaPlane(alpha *ALPH, width, height int) ([]byte, error) {
 func unfilterAlpha(plane []byte, width, height int, filter uint8) {
 	switch filter {
 	case ALPHFilterHorizontal:
-		for y := 0; y < height; y++ {
+		for y := range height {
 			row := plane[y*width : (y+1)*width]
 			// 第 0 列由上一行的同列像素预测；第 0 行没有上一行，预测值为 0。
 			// Column 0 is predicted from the pixel above it; row 0 has no
@@ -80,12 +80,12 @@ func unfilterAlpha(plane []byte, width, height int, filter uint8) {
 		for y := 1; y < height; y++ {
 			row := plane[y*width : (y+1)*width]
 			prev := plane[(y-1)*width : y*width]
-			for x := 0; x < width; x++ {
+			for x := range width {
 				row[x] += prev[x]
 			}
 		}
 	case ALPHFilterGradient:
-		for y := 0; y < height; y++ {
+		for y := range height {
 			row := plane[y*width : (y+1)*width]
 			if y == 0 {
 				for x := 1; x < width; x++ {
@@ -125,9 +125,9 @@ func applyAlpha(img *image.NRGBA, alpha *ALPH) error {
 	// A "level reduction" preprocessing stores fewer alpha levels; the
 	// reference decoder dithers them back. The values are kept as they are,
 	// which is within one quantization step of the dithered result.
-	for y := 0; y < h; y++ {
+	for y := range h {
 		row := img.Pix[y*img.Stride : y*img.Stride+w*4]
-		for x := 0; x < w; x++ {
+		for x := range w {
 			row[x*4+3] = plane[y*w+x]
 		}
 	}

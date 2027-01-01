@@ -28,9 +28,9 @@ func alphaPlane(m image.Image) ([]byte, bool) {
 
 	plane := make([]byte, w*h)
 	hasAlpha := false
-	for y := 0; y < h; y++ {
+	for y := range h {
 		row := src.Pix[y*src.Stride:]
-		for x := 0; x < w; x++ {
+		for x := range w {
 			a := row[x*4+3]
 			plane[y*w+x] = a
 			if a != 0xff {
@@ -79,7 +79,7 @@ func filterAlpha(plane []byte, width, height int, filter uint8) {
 		for y := height - 1; y >= 1; y-- {
 			row := plane[y*width : (y+1)*width]
 			prev := plane[(y-1)*width : y*width]
-			for x := 0; x < width; x++ {
+			for x := range width {
 				row[x] -= prev[x]
 			}
 		}

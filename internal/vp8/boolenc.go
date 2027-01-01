@@ -172,7 +172,7 @@ func (e *boolEncoder) putOptionalInt(prob uint8, n uint8, v int32) {
 // significant bits of low out, so the decoder's last decisions still have stream
 // to read.
 func (e *boolEncoder) finish() []byte {
-	for i := 0; i < 32; i++ {
+	for range 32 {
 		e.putBit(uniformProb, false)
 	}
 	return e.buf
@@ -221,7 +221,7 @@ var bitCostTable [2][256]float64
 var bitCostFlat [512]float64
 
 func init() {
-	for p := 0; p < 256; p++ {
+	for p := range 256 {
 		prob := float64(p) / 256
 		zero := 1e9
 		one := 1e9
@@ -269,10 +269,10 @@ var predModeCostTable [10][10][10]float64
 // functions of a package in file order, so this one follows the one that fills
 // bitCostFlat.
 func init() {
-	for pl := 0; pl < nPlane; pl++ {
-		for b := 0; b < nBand; b++ {
-			for c := 0; c < nContext; c++ {
-				for node := 0; node < nProb; node++ {
+	for pl := range nPlane {
+		for b := range nBand {
+			for c := range nContext {
+				for node := range nProb {
 					prob := defaultTokenProb[pl][b][c][node]
 					tokenCostTable[pl][b][c][0][node] = bitCostFlat[int(prob)]
 					tokenCostTable[pl][b][c][1][node] = bitCostFlat[256+int(prob)]
@@ -282,9 +282,9 @@ func init() {
 	}
 	var sink boolEncoder
 	sink.costMode = true
-	for a := 0; a < 10; a++ {
-		for l := 0; l < 10; l++ {
-			for m := 0; m < 10; m++ {
+	for a := range 10 {
+		for l := range 10 {
+			for m := range 10 {
 				sink.costBits = 0
 				writePredMode(&sink, &predProb[a][l], uint8(m))
 				predModeCostTable[a][l][m] = sink.costBits
