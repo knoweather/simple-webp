@@ -57,11 +57,19 @@ func encodeChunks(imageChunk FourCC, payload []byte, width, height int, iccp, ex
 	if alpha != nil {
 		flags |= FlagAlpha
 	}
-	// 无损 VP8L 把 alpha 压在码流里，不走独立 ALPH 块；但带 VP8X 时规范要求
-	// VP8X 的 alpha 标志与码流头 alpha_used 位一致，否则 libwebp/cv2 只会
-	// 解出 RGB，丢掉 alpha 平面（dirspeed 等双通道数据会少一个字节）。
+	// 无损 VP8L 把 alpha 编在码流里，没有独立的 ALPH 块；但只要写出 VP8X，
+	// 其中的 alpha 标志就必须与码流头 alpha_used 位一致，否则按 VP8X 标志
+	// 决定输出通道数的解码器（如 OpenCV 的 IMREAD_UNCHANGED）只给出 RGB，
+	// 丢掉 alpha 平面。没有元数据时不写 VP8X，简单容器照常从码流头解 alpha。
 	// VP8L 码流头第 36 位（第 5 字节 bit4）是 alpha_used。
-	if imageChunk == VP8LChunk && len(payload) >= 5 && payload[4]&0x10 != 0 {
+	// VP8L carries alpha inside the bitstream and has no separate ALPH chunk,
+	// but whenever a VP8X is written its alpha flag has to match the alpha_used
+	// bit in the VP8L header; decoders that pick the output channels from the
+	// VP8X flag (OpenCV's IMREAD_UNCHANGED, for instance) otherwise return RGB
+	// only and drop the alpha plane. Without metadata no VP8X is written and
+	// the simple container still decodes alpha from the header. The alpha_used
+	// bit is bit 36 of the VP8L bitstream header (bit 4 of byte 4).
+	if flags != 0 && imageChunk == VP8LChunk && len(payload) >= 5 && payload[4]&0x10 != 0 {
 		flags |= FlagAlpha
 	}
 	chunks := make([]riffChunk, 0, 6)
